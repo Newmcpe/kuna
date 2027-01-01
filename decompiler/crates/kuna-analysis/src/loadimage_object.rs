@@ -292,9 +292,40 @@ fn clamp_virtual_tails(segments: &mut [Segment]) {
 #[derive(Debug)]
 struct SegmentBytes {
     segments: Vec<Segment>,
+    /// Large, ordered disjoint maps admit a binary search by exclusive end.
+    indexed: bool,
 }
 
 impl SegmentBytes {
+    fn new(segments: Vec<Segment>) -> Self {
+        let indexed = Self::can_index(&segments);
+        Self { segments, indexed }
+    }
+
+    fn can_index(segments: &[Segment]) -> bool {
+        // A linked image normally has only a handful of load segments. A
+        // relocatable object can have one per function. Keep first-hit
+        // semantics for stacked, overlapping and wrapping mappings.
+        if segments.len() <= 8 {
+            return false;
+        }
+        let mut end = 0;
+        for segment in segments {
+            if segment.vma < end {
+                return false;
+            }
+            let Some(stop) = segment.vma.checked_add(segment.mapped_size()) else {
+                return false;
+            };
+            end = stop;
+        }
+        true
+    }
+
+    fn first_after(&self, offset: u64) -> usize {
+        self.segments.partition_point(|s| s.vma.wadd(s.mapped_size()) <= offset)
+    }
+
     /// Find the segment containing `offset`, or the closest segment above it
     /// (C++ `LoadImageBfd::findSection`, `loadimage_bfd.cc:99`).  Returns the
     /// index into [`Self::segments`] and the segment size, or `None` for "no
@@ -304,6 +335,12 @@ impl SegmentBytes {
     /// an address in a zero-filled RAM tail resolves to the segment that maps
     /// it instead of falling through to the "closest above" scan.
     fn find_section(&self, offset: u64) -> Option<(usize, u64)> {
+        if self.indexed {
+            // First end beyond the address is either its containing segment
+            // or, for a hole, the first start strictly above the address.
+            let i = self.first_after(offset);
+            return self.segments.get(i).map(|s| (i, s.mapped_size()));
+        }
         // First pass: the segment that actually contains `offset`.
         for (i, s) in self.segments.iter().enumerate() {
             let start = s.vma;
@@ -390,6 +427,18 @@ impl ImageBytes for SegmentBytes {
 
     fn mapped_covers(&self, lo: u64, hi: u64) -> bool {
         let mut cur = lo;
+        if self.indexed && lo < hi {
+            for s in &self.segments[self.first_after(lo)..] {
+                if s.vma > cur {
+                    return false;
+                }
+                cur = s.vma.wadd(s.mapped_size());
+                if cur >= hi {
+                    return true;
+                }
+            }
+            return false;
+        }
         while cur < hi {
             // The furthest mapped extent of every segment that contains `cur`:
             // segments may stack at one vma (a COFF object read through the
@@ -2207,7 +2256,7 @@ impl ObjectLoadImage {
             got_function_slots: crate::loader::kuna_elfgotimports::function_slots(&file),
             archtype,
             fallback_archtype,
-            bytes: Arc::new(SegmentBytes { segments }),
+            bytes: Arc::new(SegmentBytes::new(segments)),
             sections,
             section_metadata,
             image_entry,
@@ -2428,7 +2477,7 @@ impl ObjectLoadImage {
             got_function_slots: crate::loader::kuna_elfgotimports::function_slots(&file),
             archtype,
             fallback_archtype,
-            bytes: Arc::new(SegmentBytes { segments }),
+            bytes: Arc::new(SegmentBytes::new(segments)),
             sections,
             section_metadata,
             // A pre-link object declares no entry, and has no static base.
@@ -3127,6 +3176,8 @@ impl LoadImage for ObjectLoadImage {
         for s in &mut bytes.segments {
             s.vma = s.vma.wadd(badjust);
         }
+        // A wrapping rebase can put the segments out of address order.
+        bytes.indexed = SegmentBytes::can_index(&bytes.segments);
         for s in &mut self.sections {
             s.vma = s.vma.wadd(badjust);
         }
@@ -3787,6 +3838,38 @@ mod alias_tests;
 mod tests {
     use super::*;
     use kuna_base::space::{addrspace_flags, spacetype, AddrSpaceManager, ConstantSpace};
+
+    #[test]
+    fn indexed_segments_match_first_hit_and_linear_coverage() {
+        let map = || {
+            SegmentBytes::new((0..32u64).map(|i| {
+                let mut s = Segment::file_backed(8 * i + 3, vec![i as u8; (i % 5) as usize]);
+                s.memsz = [8, 0, 6, 8][i as usize % 4];
+                s
+            }).collect())
+        };
+        let fast = map();
+        assert!(fast.indexed);
+        let mut reference = map();
+        reference.indexed = false;
+        for addr in 0..270 {
+            assert_eq!(fast.find_section(addr), reference.find_section(addr));
+            for len in [0, 1, 4, 8, 19, 50] {
+                assert_eq!(fast.mapped_covers(addr, addr + len), reference.mapped_covers(addr, addr + len));
+            }
+            let (mut a, mut b) = ([0x55; 25], [0x55; 25]);
+            assert_eq!(fast.fill_span(&mut a, addr), reference.fill_span(&mut b, addr));
+            assert_eq!(a, b);
+        }
+        let mut segments = fast.segments;
+        segments[1].vma = segments[0].vma;
+        assert!(!SegmentBytes::can_index(&segments));
+        segments[1].vma = 11;
+        segments.last_mut().unwrap().vma = u64::MAX;
+        assert!(!SegmentBytes::can_index(&segments));
+        segments.last_mut().unwrap().vma = 0;
+        assert!(!SegmentBytes::can_index(&segments));
+    }
 
     #[test]
     fn split_parts_pair_with_their_raw_parent_names() {

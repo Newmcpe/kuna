@@ -124,7 +124,7 @@ pub(crate) enum Verdict {
 /// The functions known not to return, and those of them whose proof rests on a
 /// loop ([`Verdict::Endless`]).
 #[derive(Clone, Copy)]
-struct Ends<'a> {
+pub(crate) struct Ends<'a> {
     all: &'a BTreeSet<u64>,
     endless: &'a BTreeSet<u64>,
     misses: Option<&'a std::cell::RefCell<Vec<u64>>>,
@@ -139,7 +139,7 @@ impl<'a> Ends<'a> {
 
     // Both sets grow only when a previously nonterminal entry is promoted.
     // Record actual misses, including jumps, fall-through and landing pads.
-    fn contains(self, addr: &u64) -> bool {
+    pub(crate) fn contains(self, addr: &u64) -> bool {
         let hit = self.all.contains(addr);
         if !hit {
             if let Some(misses) = self.misses {
@@ -943,12 +943,11 @@ fn function_reaches_only_noreturn(
 pub(crate) fn proven_no_return(
     listing: &Listing,
     entry: u64,
-    terminal: &BTreeSet<u64>,
+    ends: Ends<'_>,
     resume: &Resumption,
     returns: &ReturnSites,
 ) -> Verdict {
     let slots = BTreeSet::new();
-    let ends = Ends::known(terminal);
     function_reaches_only_noreturn(listing, entry, ends, &slots, &ErrorRecognizer::disabled(), resume, returns)
 }
 
@@ -1367,7 +1366,25 @@ fn propagate_noreturn(listing: &Listing, rules: &Rules) -> Propagated {
     propagate_with_index_from(listing, rules, 3)
 }
 
-fn propagate_with_index_from(listing: &Listing, rules: &Rules, index_from: usize) -> Propagated {
+pub(crate) struct Conclusions {
+    pub(crate) discovered: BTreeMap<u64, NoReturnFact>,
+    pub(crate) refused: BTreeMap<u64, &'static str>,
+    terminal: BTreeSet<u64>,
+    endless: BTreeSet<u64>,
+}
+
+/// Both discovery and propagation grow a terminal set in address order.
+/// A judgment must observe that set through `Ends` so failed lookups, even
+/// in a reach walk, wake exactly the candidates that might need a new proof.
+/// Only propagation may promote a loop, and it checks catches afterwards.
+pub(crate) fn infer_noreturn(
+    listing: &Listing,
+    candidates: &[u64],
+    index_from: usize,
+    pass: &str,
+    skip: impl Fn(u64, &BTreeSet<u64>) -> bool,
+    mut judge: impl FnMut(u64, Ends<'_>) -> (Verdict, &'static str),
+) -> Conclusions {
     let mut discovered: BTreeMap<u64, NoReturnFact> = BTreeMap::new();
     let mut refused: BTreeMap<u64, &'static str> = BTreeMap::new();
     // The "already no-return" anchor set: the Known-seeded functions plus
@@ -1381,10 +1398,6 @@ fn propagate_with_index_from(listing: &Listing, rules: &Rules, index_from: usize
 
     let mut endless: BTreeSet<u64> = BTreeSet::new();
 
-    let candidates: Vec<u64> = listing.functions().map(|(&entry, _)| entry).collect();
-    let skip = |entry: u64, terminal: &BTreeSet<u64>| {
-        Some(entry) == rules.resuming_entry || skip_candidate(listing, entry, terminal, rules.excluded)
-    };
     let trace = tracing();
 
     let misses = std::cell::RefCell::new(Vec::new());
@@ -1400,7 +1413,7 @@ fn propagate_with_index_from(listing: &Listing, rules: &Rules, index_from: usize
         // The first indexed pass still visits every candidate. A later
         // judgment can change only if one of its failed lookups became true.
         let watch = (sweeps >= index_from).then_some(&misses);
-        let full = if sweeps <= index_from { candidates.as_slice() } else { &[] };
+        let full = if sweeps <= index_from { candidates } else { &[] };
         let mut entries = full.iter().copied();
         while let Some(entry) = entries.next().or_else(|| ready.pop_first()) {
             if skip(entry, &terminal) {
@@ -1410,7 +1423,7 @@ fn propagate_with_index_from(listing: &Listing, rules: &Rules, index_from: usize
                 keys.borrow_mut().clear();
             }
             let ends = Ends { all: &terminal, endless: &endless, misses: watch };
-            match rules.judge(listing, entry, ends) {
+            match judge(entry, ends) {
                 (verdict @ (Verdict::NoReturn | Verdict::Endless), rule) => {
                     if verdict == Verdict::Endless {
                         endless.insert(entry);
@@ -1420,7 +1433,7 @@ fn propagate_with_index_from(listing: &Listing, rules: &Rules, index_from: usize
                         .and_then(|f| f.name.clone())
                         .unwrap_or_else(|| format!("sub_{entry:x}"));
                     if trace {
-                        eprintln!("noreturn-rule {entry:#x} propagate/{rule}");
+                        eprintln!("noreturn-rule {entry:#x} {pass}/{rule}");
                     }
                     discovered.insert(entry, NoReturnFact { addr: entry, name });
                     terminal.insert(entry);
@@ -1456,8 +1469,18 @@ fn propagate_with_index_from(listing: &Listing, rules: &Rules, index_from: usize
         }
         std::mem::swap(&mut ready, &mut later);
     }
+    Conclusions { discovered, refused, terminal, endless }
+}
 
-    if trace {
+fn propagate_with_index_from(listing: &Listing, rules: &Rules, index_from: usize) -> Propagated {
+    let candidates: Vec<u64> = listing.functions().map(|(&entry, _)| entry).collect();
+    let skip = |entry: u64, terminal: &BTreeSet<u64>| {
+        Some(entry) == rules.resuming_entry || skip_candidate(listing, entry, terminal, rules.excluded)
+    };
+    let Conclusions { mut discovered, mut refused, mut terminal, endless } = infer_noreturn(
+        listing, &candidates, index_from, "propagate", skip, |entry, ends| rules.judge(listing, entry, ends),
+    );
+    if tracing() {
         // Which verdicts the resumption points decided: the walk without them.
         let none = Resumption::none();
         let bare = Rules { resume: &none, ..*rules };

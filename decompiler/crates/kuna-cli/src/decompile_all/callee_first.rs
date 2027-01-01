@@ -148,7 +148,7 @@ pub(crate) fn decompile_callee_first(
         slots.put(index, first);
         if let Some(k) = vote_key(&targets[index]) {
             reads.decompiled(k);
-            prog.arch_mut().kuna_gottailcall.seen.insert(k);
+            prog.arch_mut().kuna_gottailcall.mark_seen(k);
         }
         reads.settle(prog, &targets, &plan, &base, &mut slots);
     }

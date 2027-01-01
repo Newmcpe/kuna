@@ -1867,7 +1867,7 @@ impl BlockGraph {
         }
         let comps: Vec<BlockId> = self.arena[graph_id].list.clone();
         let entry = comps[0];
-        for mybl in comps {
+        for &mybl in &comps {
             // walk intothis
             let mut i = 0;
             while i < self.arena[mybl].intothis.len() {
@@ -1903,8 +1903,66 @@ impl BlockGraph {
                     }
                 }
             }
+            // Process the head first so a direct default edge still wins
+            // over the cases in dedup's original first-encounter order.
+            if mybl == entry && comps.len() > 32 && self.arena[graph_id].get_type() == BlockType::Switch {
+                self.redirect_common_switch_exit(graph_id, entry, &comps[1..]);
+            }
         }
         self.dedup(graph_id);
+    }
+
+    /// Redirect one edge per case to a common exit. The ordinary path scans
+    /// the entire incoming list for each case, then closes each gap separately.
+    /// This path compacts once, retaining the first case's incoming slot and
+    /// label. Only the outgoing mirror inherits the union of the case labels.
+    fn redirect_common_switch_exit(&mut self, switch: BlockId, head: BlockId, cases: &[BlockId]) -> bool {
+        let first = cases[0];
+        if self.arena[first].size_out() != 1 {
+            return false;
+        }
+        let exit = self.arena[first].get_out(0);
+        if self.arena[exit].parent == Some(switch)
+            || self.arena[exit].flags & (block_flags::f_mark | block_flags::f_mark2) != 0
+        {
+            return false;
+        }
+        for &id in cases {
+            let case = &self.arena[id];
+            if case.size_in() != 1 || case.get_in(0) != head || case.is_switch_out()
+                || case.size_out() != 1 || case.get_out(0) != exit || !case.is_decision_out(0)
+            {
+                return false;
+            }
+        }
+
+        let mut incoming = std::mem::take(&mut self.arena[exit].intothis);
+        let out_slot = self.arena[switch].size_out();
+        let mut label = 0;
+        let mut kept = None;
+        let mut slot = 0;
+        incoming.retain_mut(|edge| {
+            let src = edge.point.expect("switch exit edge");
+            if self.arena[src].parent == Some(switch) {
+                label |= edge.label;
+                if src != first {
+                    return false;
+                }
+                kept = Some(slot);
+                edge.point = Some(switch);
+                edge.reverse_index = out_slot;
+            } else {
+                self.arena[src].outofthis[edge.reverse_index as usize].reverse_index = slot;
+            }
+            slot += 1;
+            true
+        });
+        self.arena[exit].intothis = incoming;
+        for &id in cases {
+            self.arena[id].outofthis.clear();
+        }
+        self.arena[switch].outofthis.push(BlockEdge::new(exit, label, kept.expect("first case edge")));
+        true
     }
 
     fn attach_component(&mut self, ident: BlockId, n: BlockId) {
@@ -3014,17 +3072,19 @@ impl BlockGraph {
         tc: BlockId,
         fc: BlockId,
     ) -> BlockId {
-        self.new_block_if_else_in_pass(graph_id, cond, tc, fc, false)
+        self.new_block_if_arms(graph_id, &[cond, tc, fc], false)
     }
 
-    pub(crate) fn new_block_if_else_in_pass(
-        &mut self, graph_id: BlockId, cond: BlockId, tc: BlockId, fc: BlockId, defer: bool,
+    /// A condition and its true arm, optionally followed by the false arm.
+    pub(crate) fn new_block_if_arms(
+        &mut self, graph_id: BlockId, nodes: &[BlockId], defer: bool,
     ) -> BlockId {
+        debug_assert!(matches!(nodes.len(), 2 | 3));
         let ret = self.arena.insert(FlowBlock::new_kind(BlockKind::If {
             gototype: block_flags::f_goto_goto,
             gototarget: None,
         }));
-        self.identify_fold(graph_id, ret, &[cond, tc, fc], defer);
+        self.identify_fold(graph_id, ret, nodes, defer);
         self.force_output_num(ret, 1);
         ret
     }

@@ -1070,14 +1070,15 @@ impl<'a> RegionStructurer<'a> {
             && crate::kuna_switchcond::misplaced_condition(self.graph, self.graph_id).is_none())
     }
 
-    /// Full if/else diamonds with no intervening blocks, ending in one exit.
+    /// A chain of full if/else diamonds or of true-arm guards, ending in one exit.
     /// Every join has exactly the two arm predecessors, so the walk from the
     /// entry cannot revisit a head. Counting its nodes excludes disconnected
     /// components. Require clear marks as the usual root compaction clears them.
     fn is_diamond_chain(&self) -> bool {
         use crate::block::block_flags::{f_mark, f_mark2};
         let n = self.size();
-        if n < 7 || n % 3 != 1 {
+        let guards_possible = n >= 65 && n % 2 == 1;
+        if n < 7 || (n % 3 != 1 && !guards_possible) {
             return false;
         }
         let mut entry = None;
@@ -1086,6 +1087,9 @@ impl<'a> RegionStructurer<'a> {
             if node.get_parent() != Some(self.graph_id)
                 || node.is_switch_out()
                 || node.get_flags() & (f_mark | f_mark2) != 0
+                // Redirecting an edge can copy its incoming label, which
+                // may carry additional flags after a predecessor dedup.
+                || (0..node.size_in()).any(|i| !node.is_decision_in(i))
             {
                 return false;
             }
@@ -1094,15 +1098,30 @@ impl<'a> RegionStructurer<'a> {
             }
         }
         let Some(mut head) = entry else { return false };
-        for _ in 0..n / 3 {
-            let Some((tc, fc)) = self.if_else_arms(head) else { return false };
-            if [tc, fc].iter().any(|&arm| {
-                let arm = self.graph.block(arm);
-                arm.get_parent() != Some(self.graph_id) || !arm.is_decision_out(0)
-            }) {
-                return false;
+        let guards = guards_possible && self.if_then_true_clause(head).is_some();
+        if !guards && n % 3 != 1 {
+            return false;
+        }
+        let width = if guards { 2 } else { 3 };
+        let valid_arm = |id| {
+            let arm = self.graph.block(id);
+            arm.get_parent() == Some(self.graph_id) && arm.is_decision_out(0)
+        };
+        for _ in 0..n / width {
+            if guards {
+                let Some(tc) = self.if_then_true_clause(head) else { return false };
+                let b = self.graph.block(head);
+                if !valid_arm(tc) || !b.is_decision_out(0) {
+                    return false;
+                }
+                head = b.get_false_out();
+            } else {
+                let Some((tc, fc)) = self.if_else_arms(head) else { return false };
+                if !valid_arm(tc) || !valid_arm(fc) {
+                    return false;
+                }
+                head = self.graph.block(tc).get_out(0);
             }
-            head = self.graph.block(tc).get_out(0);
             let join = self.graph.block(head);
             if join.get_parent() != Some(self.graph_id) || join.size_in() != 2 {
                 return false;
@@ -1130,7 +1149,10 @@ impl<'a> RegionStructurer<'a> {
             }
             let (tc, fc) = (node.get_true_out(), node.get_false_out());
             let join = self.graph.block(tc).get_out(0);
-            let folded = self.graph.new_block_if_else_in_pass(root, id, tc, fc, true);
+            // In a one-arm guard the false successor is the join itself.
+            let nodes = [id, tc, fc];
+            let len = if fc == join { 2 } else { 3 };
+            let folded = self.graph.new_block_if_arms(root, &nodes[..len], true);
             if expired() {
                 return Ok(false);
             }
@@ -1302,15 +1324,21 @@ impl<'a> RegionStructurer<'a> {
     /// arm, which needs no `negateCondition`; the mirror `i == 0` arm is
     /// [`Self::try_if_then_false_clause`].
     fn try_if_then_true_clause(&mut self, bl: BlockId) -> KunaResult<bool> {
+        let Some(clause) = self.if_then_true_clause(bl) else { return Ok(false) };
+        self.graph.new_block_if(self.graph_id, bl, clause);
+        Ok(true)
+    }
+
+    fn if_then_true_clause(&self, bl: BlockId) -> Option<BlockId> {
         let b = self.graph.block(bl);
         if b.size_out() != 2 || b.is_switch_out() || !self.renders_branch(bl) {
-            return Ok(false);
+            return None;
         }
         if b.get_out(0) == bl || b.get_out(1) == bl {
-            return Ok(false); // no loops
+            return None; // no loops
         }
         if b.is_goto_out(0) || b.is_goto_out(1) || !b.is_decision_out(1) {
-            return Ok(false);
+            return None;
         }
         // Only the true-edge clause (i == 1): the clause is the true successor,
         // and after the clause control reaches the false successor.
@@ -1318,17 +1346,12 @@ impl<'a> RegionStructurer<'a> {
         let after = b.get_false_out();
         let cb = self.graph.block(clause);
         if cb.size_in() != 1 || cb.size_out() != 1 {
-            return Ok(false);
+            return None;
         }
         if cb.is_switch_out() || cb.is_goto_out(0) {
-            return Ok(false);
+            return None;
         }
-        if cb.get_out(0) != after {
-            return Ok(false); // path after the clause must be the other branch
-        }
-        let graph_id = self.graph_id;
-        self.graph.new_block_if(graph_id, bl, clause);
-        Ok(true)
+        (cb.get_out(0) == after).then_some(clause)
     }
 
     /// If-then with the clause on the **false** edge (Ghidra `ruleBlockIf`'s
@@ -2103,6 +2126,9 @@ impl<'a> RegionStructurer<'a> {
     /// first and its now-collapsed body becomes a single node inside the outer
     /// loop.  Stable within a depth class by `index`.
     fn order_loop_heads_innermost_first(&self, heads: &[BlockId]) -> Vec<BlockId> {
+        if heads.len() < 2 {
+            return heads.to_vec();
+        }
         // For each head, count how many OTHER heads sit inside its body (its
         // "outerness").  Innermost = 0 inner heads; sort ascending by that count,
         // then by descending index (deeper RPO first) as a stable tiebreak.
@@ -2149,6 +2175,8 @@ impl<'a> RegionStructurer<'a> {
     /// natural-loop body, computed over the live `sblocks` graph using the
     /// dominator info (`immed_dom`/`index`) copied from `bblocks`.
     fn natural_loop_body(&self, head: BlockId) -> Vec<BlockId> {
+        use crate::block::{DominatesMemo, DOMINATES_SHORT_WALK};
+        let mut memo = None;
         let mut body: Vec<BlockId> = vec![head];
         let mut in_body = crate::kuna_fasthash::FxHashSet::default();
         in_body.insert(head);
@@ -2173,7 +2201,14 @@ impl<'a> RegionStructurer<'a> {
                     continue;
                 }
                 // Only nodes dominated by head belong to the natural loop.
-                if self.graph.dominates(head, Some(p)) {
+                // Queries share one head on an immutable graph. Keep short
+                // walks allocation-free and cache longer shared paths locally.
+                let dominated = self.graph.dominates_within(head, Some(p), DOMINATES_SHORT_WALK)
+                    .unwrap_or_else(|| {
+                        let memo = memo.get_or_insert_with(|| DominatesMemo::new(head));
+                        self.graph.dominates_memo(memo, Some(p))
+                    });
+                if dominated {
                     in_body.insert(p);
                     body.push(p);
                     stack.push(p);
@@ -3590,17 +3625,25 @@ mod tests {
         graph(3 * n + 1, &edges)
     }
 
+    fn true_guards(n: usize) -> (BlockGraph, BlockId, Vec<BlockId>) {
+        let (mut g, root, b) = diamonds(n);
+        for i in 0..n {
+            g.swap_edges(b[2 * i]);
+        }
+        (g, root, b)
+    }
+
     #[test]
     fn diamond_chain_matches_each_round_in_component_order() {
         // Compare the entire arena, including allocation order, edge labels,
         // reverse indices and parents. Interrupt before every possible fold.
-        let run = |n: usize, order: usize, stop: usize, batch: bool| {
-            let (mut g, root, b) = full_diamonds(n);
+        let run = |n: usize, guards: bool, order: usize, stop: usize, batch: bool| {
+            let (mut g, root, b) = if guards { true_guards(n) } else { full_diamonds(n) };
             g.block_mut(root).set_index(-1);
             for (i, &id) in b.iter().enumerate() {
                 g.block_mut(id).set_index((b.len() - i) as int4);
-                if i < 3 * n {
-                    if i % 6 == 0 {
+                if i + 1 < b.len() {
+                    if !guards && i % 6 == 0 {
                         g.swap_edges(id);
                     }
                     g.set_out_edge_flag(id, 0, crate::block::edge_flags::f_tree_edge);
@@ -3636,12 +3679,75 @@ mod tests {
             assert_eq!(g.side_entries, 0);
             format!("{:?}", g.arena.iter().collect::<Vec<_>>())
         };
-        for n in [2, 3, 8, 11] {
+        for (n, guards) in [(2, false), (3, false), (8, false), (11, false), (32, true)] {
             for order in 0..3 {
                 for stop in 0..=2 * n {
-                    assert_eq!(run(n, order, stop, true), run(n, order, stop, false), "{n} {order} {stop}");
+                    assert_eq!(run(n, guards, order, stop, true), run(n, guards, order, stop, false),
+                        "{n} {guards} {order} {stop}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn guard_chain_declines_nonstructural_edges_shared_joins_and_false_arms() {
+        use crate::block::edge_flags;
+        for variant in 0..5 {
+            let (mut g, root, b) = true_guards(33);
+            match variant {
+                0 => g.set_out_edge_flag(b[8], 0, edge_flags::f_back_edge),
+                1 => g.set_out_edge_flag(b[9], 0, edge_flags::f_goto_edge),
+                2 => g.add_edge(b[66], b[10]),
+                3 => g.swap_edges(b[8]),
+                _ => g.block_mut(b[10]).set_mark(),
+            }
+            assert!(!RegionStructurer::new(&mut g, root).is_diamond_chain());
+        }
+    }
+
+    #[test]
+    fn guard_chain_declines_nonstructural_incoming_mirror() {
+        let (mut g, root, b) = true_guards(32);
+        let extra = g.new_block(root);
+        g.add_edge(b[63], extra);
+        g.set_out_edge_flag(b[63], 1, crate::block::edge_flags::f_goto_edge);
+        // Dedup keeps the first outgoing label but unions the incoming flags.
+        let join = g.new_block_list(root, &[b[64], extra]).unwrap();
+        assert_eq!(g.block(b[63]).size_out(), 1);
+        assert!(g.block(b[63]).is_decision_out(0));
+        assert!(!g.block(join).is_decision_in(g.block(b[63]).get_out_rev_index(0)));
+        assert!(!RegionStructurer::new(&mut g, root).is_diamond_chain());
+    }
+
+    #[test]
+    fn natural_loop_body_matches_plain_dominance_with_side_entries() {
+        let n = 128;
+        for side in [None, Some(n / 2), Some(n - 3)] {
+            let mut edges = vec![(0, 1), (n + 1, n + 3), (n + 2, n + 3)];
+            for i in 1..=n {
+                edges.push((i, if i == n { 1 } else { i + 1 }));
+                edges.push((i, n + 1 + i % 2));
+            }
+            if let Some(i) = side {
+                edges.push((0, i));
+            }
+            let (mut g, root, b) = graph(n + 4, &edges);
+            g.set_start_block(root, b[0]);
+            let mut roots = Vec::new();
+            g.structure_loops(root, &mut roots);
+            g.calc_forward_dominator(root, &roots);
+            g.set_out_edge_flag(b[n], 0, crate::block::edge_flags::f_back_edge);
+            let head = b[1];
+            let mut expected = vec![head, b[n]];
+            expected.extend(b[2..n].iter().rev().copied().take_while(|&p| g.dominates(head, Some(p))));
+            if side.is_none() {
+                assert_eq!(expected.len(), n);
+            } else {
+                assert_eq!(expected.len(), 2);
+            }
+            let st = RegionStructurer::new(&mut g, root);
+            assert_eq!(st.natural_loop_body(head), expected);
+            assert_eq!(st.order_loop_heads_innermost_first(&[head]), vec![head]);
         }
     }
 

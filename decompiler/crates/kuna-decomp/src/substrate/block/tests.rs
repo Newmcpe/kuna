@@ -56,6 +56,88 @@ fn build_graph(n: usize) -> (BlockGraph, BlockId, Vec<BlockId>) {
 }
 
 #[test]
+fn common_switch_exits_match_individual_redirects_and_dedup() {
+    let run = |batch: bool, direct: bool, stride: usize| {
+        let n = 64;
+        let (mut g, root, b) = build_graph(n + 5);
+        let (head, exit, before, outside) = (b[0], b[n + 1], b[n + 2], b[n + 3]);
+        g.block_mut(head).set_flag(block_flags::f_switch_out);
+        g.add_edge(before, head);
+        g.add_edge(before, exit);
+        for &case in &b[1..=n] {
+            g.add_edge(head, case);
+        }
+        for i in 0..n {
+            if direct && i == n / 4 {
+                g.add_in_edge(exit, head, edge_flags::f_defaultswitch_edge);
+            }
+            if i == n / 2 {
+                g.add_edge(outside, exit);
+            }
+            let j = (i * stride + 11) % n;
+            let flag = if j == 0 { edge_flags::f_tree_edge } else { edge_flags::f_cross_edge };
+            g.add_in_edge(exit, b[1 + j], flag);
+        }
+        g.add_edge(b[n + 4], exit);
+        // The general redirect reads the destination's incoming label.
+        g.arena[b[1]].outofthis[0].label = edge_flags::f_forward_edge;
+        let kind = || BlockKind::Switch { caseblocks: Vec::new(), jt_index: 0 };
+        let folded = g.arena.insert(FlowBlock::new_kind(if batch { kind() } else { BlockKind::Graph }));
+        g.identify_internal(root, folded, &b[..=n]);
+        g.arena[folded].kind = kind();
+        g.add_block(root, folded);
+        assert_eq!(g.side_entries, 0);
+        assert_eq!(g.block(folded).size_out(), 1);
+        assert_eq!(g.block(exit).size_in(), 4);
+        let extra = if direct { edge_flags::f_defaultswitch_edge } else { 0 };
+        assert_eq!(g.block(folded).get_out_label(0), edge_flags::f_tree_edge | edge_flags::f_cross_edge | extra);
+        let pos = g.block(folded).get_out_rev_index(0);
+        assert_eq!(g.block(exit).get_in_label(pos), if direct { extra } else { edge_flags::f_tree_edge });
+        assert_edges_consistent(&g, root);
+        assert_edges_consistent(&g, folded);
+        format!("{:?}", g.arena.iter().collect::<Vec<_>>())
+    };
+    for direct in [false, true] {
+        for stride in [1, 7, 29, 63] {
+            assert_eq!(run(true, direct, stride), run(false, direct, stride));
+        }
+    }
+}
+
+#[test]
+fn common_switch_exit_requires_single_entry_arms_and_one_structured_exit() {
+    for variant in 0..5 {
+        let (mut g, _root, b) = build_graph(36);
+        let (head, exit, outside) = (b[0], b[33], b[34]);
+        let switch = g.arena.insert(FlowBlock::new_kind(BlockKind::Switch {
+            caseblocks: Vec::new(),
+            jt_index: 0,
+        }));
+        g.attach_component(switch, head);
+        for &case in &b[1..=32] {
+            g.add_edge(head, case);
+            g.add_edge(case, exit);
+            g.attach_component(switch, case);
+        }
+        match variant {
+            0 => g.set_out_edge_flag(b[30], 0, edge_flags::f_back_edge),
+            1 => g.add_edge(outside, b[31]),
+            2 => g.add_edge(b[32], outside),
+            3 => {
+                g.remove_edge(b[29], exit);
+                g.add_edge(b[29], outside);
+            }
+            _ => {}
+        }
+        let before = format!("{:?}", g.arena.iter().collect::<Vec<_>>());
+        assert_eq!(g.redirect_common_switch_exit(switch, head, &b[1..=32]), variant == 4);
+        if variant != 4 {
+            assert_eq!(format!("{:?}", g.arena.iter().collect::<Vec<_>>()), before);
+        }
+    }
+}
+
+#[test]
 fn nested_folds_keep_parent_order_and_clear_membership_marks() {
     let (mut g, root, v) = build_graph(6);
     g.add_edge(v[0], v[4]);

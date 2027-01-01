@@ -5990,6 +5990,8 @@ pub struct JumpTable {
     addresstable: Vec<Address>,
     /// Map from basic-blocks to address table index (C++ `block2addr`).
     block2addr: Vec<IndexPair>,
+    /// Offsets into block2addr by outgoing edge. Rebuilt on first large lookup.
+    block_offsets: std::cell::OnceCell<Vec<usize>>,
     /// The case label for each explicit target (C++ `label`).
     label: Vec<uintb>,
     /// Any recovered in-memory data for the jump-table (C++ `loadpoints`).
@@ -6078,6 +6080,7 @@ impl JumpTable {
             origmodel: None,
             addresstable: Vec::new(),
             block2addr: Vec::new(),
+            block_offsets: Default::default(),
             label: Vec::new(),
             loadpoints: Vec::new(),
             row_loads: None,
@@ -6127,6 +6130,7 @@ impl JumpTable {
             origmodel: None,
             addresstable: op2.addresstable.clone(),
             block2addr: Vec::new(),
+            block_offsets: Default::default(),
             label: Vec::new(),
             loadpoints: op2.loadpoints.clone(),
             row_loads: op2.row_loads.clone(),
@@ -6365,6 +6369,7 @@ impl JumpTable {
     pub fn kuna_push_entry(&mut self, target_start: Address, out_index: int4, lab: uintb) {
         self.addresstable.push(target_start);
         self.last_block = out_index;
+        self.block_offsets.take();
         self.block2addr
             .push(IndexPair::new(out_index, self.addresstable.len() as int4 - 1));
         self.label.push(lab);
@@ -6374,6 +6379,7 @@ impl JumpTable {
     /// address index, the `switchOver` post-condition the structurer/printer rely
     /// on) and record the default out-edge.
     pub fn kuna_finalize(&mut self, default_out_index: int4) {
+        self.block_offsets.take();
         self.block2addr.sort();
         self.default_block = default_out_index;
         self.partial_table = false;
@@ -6542,16 +6548,56 @@ impl JumpTable {
             .ok_or_else(|| KunaError::lowlevel("addBlockToSwitch: BRANCHIND has no parent"))?;
         // The block WILL be added to the end of the out-edges
         self.last_block = fd.bblocks_ref().block(parent).size_out();
+        self.block_offsets.take();
         self.block2addr
             .push(IndexPair::new(self.last_block, self.addresstable.len() as int4 - 1));
         self.label.push(lab);
         Ok(())
     }
 
+    fn clear_block_mapping(&mut self) {
+        self.block_offsets.take();
+        self.block2addr.clear();
+    }
+
+    /// Each position occupies one contiguous run on a finalized table. Index
+    /// the runs once, without caching the CFG's mutable mapping to positions.
+    /// Small, sparse or still unordered tables keep their original scans.
+    fn indexed_entries(&self, position: int4) -> Option<&[IndexPair]> {
+        let pairs = &self.block2addr;
+        if pairs.len() < 32 {
+            return None;
+        }
+        let offsets = self.block_offsets.get_or_init(|| {
+            let mut offsets = Vec::new();
+            for (i, pair) in pairs.iter().enumerate() {
+                let pos = pair.block_position as usize;
+                if pos > pairs.len().saturating_mul(2) || pos < offsets.len().saturating_sub(1) {
+                    return Vec::new();
+                }
+                // Missing positions have empty runs ending at this same offset.
+                offsets.resize(pos + 1, i);
+            }
+            offsets.push(pairs.len());
+            offsets
+        });
+        if offsets.is_empty() {
+            return None;
+        }
+        let pos = position as usize;
+        if pos >= offsets.len() - 1 {
+            return Some(&[]);
+        }
+        Some(&pairs[offsets[pos]..offsets[pos + 1]])
+    }
+
     /// Return the number of address table entries that target the given block
     /// (C++ `JumpTable::numIndicesByBlock`, `jumptable.cc:2588`).
     pub fn num_indices_by_block(&self, fd: &Funcdata, bl: BlockId) -> KunaResult<int4> {
         let pos = self.block2_position(fd, bl)?;
+        if let Some(entries) = self.indexed_entries(pos) {
+            return Ok(entries.len() as int4);
+        }
         // equal_range over block2addr by compareByPosition
         let mut count = 0;
         for ip in self.block2addr.iter() {
@@ -6566,6 +6612,9 @@ impl JumpTable {
     /// [`get_index_by_block`](Self::get_index_by_block) counts them.
     pub fn kuna_indices_by_block(&self, fd: &Funcdata, bl: BlockId) -> KunaResult<Vec<int4>> {
         let pos = self.block2_position(fd, bl)?;
+        if let Some(entries) = self.indexed_entries(pos) {
+            return Ok(entries.iter().map(|ip| ip.address_index).collect());
+        }
         Ok(self.block2addr.iter().filter(|ip| ip.block_position == pos).map(|ip| ip.address_index).collect())
     }
 
@@ -6573,6 +6622,10 @@ impl JumpTable {
     /// block (C++ `JumpTable::getIndexByBlock`, `jumptable.cc:2635`).
     pub fn get_index_by_block(&self, fd: &Funcdata, bl: BlockId, i: int4) -> KunaResult<int4> {
         let block_pos = self.block2_position(fd, bl)?;
+        if let Some(entries) = self.indexed_entries(block_pos) {
+            return entries.get(i as usize).map(|p| p.address_index)
+                .ok_or_else(|| KunaError::lowlevel("Could not get jumptable index for block"));
+        }
         let mut count = 0;
         // block2addr is sorted by IndexPair order; iterate in order.
         for ip in self.block2addr.iter() {
@@ -6612,7 +6665,7 @@ impl JumpTable {
     /// Set out-edge of the last entry to the default; trivial-switch mapping
     /// (C++ `JumpTable::trivialSwitchOver`, `jumptable.cc:2744`).
     pub fn trivial_switch_over(&mut self, fd: &Funcdata) -> KunaResult<()> {
-        self.block2addr.clear();
+        self.clear_block_mapping();
         self.block2addr.reserve(self.addresstable.len());
         let parent = fd
             .obank()
@@ -6762,7 +6815,7 @@ impl JumpTable {
             self.jmodel = None;
         }
         self.addresstable.clear();
-        self.block2addr.clear();
+        self.clear_block_mapping();
         self.last_block = -1;
         self.label.clear();
         self.loadpoints.clear();
@@ -6805,7 +6858,7 @@ impl JumpTable {
     where
         F: Fn(&Address) -> KunaResult<OpId>,
     {
-        self.block2addr.clear();
+        self.clear_block_mapping();
         self.block2addr.reserve(self.addresstable.len());
         let parent = fd
             .obank()
@@ -7504,7 +7557,7 @@ impl JumpTable {
             return;
         }
         let starts = std::mem::take(&mut self.addresstable);
-        self.block2addr.clear();
+        self.clear_block_mapping();
         self.label.clear();
         for (pos, start) in (0..).zip(starts) {
             let mut values: Vec<Address> = self

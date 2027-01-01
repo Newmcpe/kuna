@@ -6397,3 +6397,5 @@ as it does with the option off. Observed: a tail stored below an object the
 compiler realigned inside the reservation (GCC's `(SP + 15) & ~15`) and 32-bit
 PowerPC SysV calls. A call reached both with and without a reservation likewise
 keeps its outgoing words written relative to the merged stack pointer.
+
+The global STORE guard checks its remaining budget before traversing cached candidates. Global LOAD guards count loads that have an unknown address when building the per-space list. Those loads count against every range, so a range that cannot fit is rejected before filtering. The remaining candidates retain opcode order and an oversized range consumes no budget.

@@ -70,6 +70,7 @@ use kuna_num::pcoderaw::VarnodeData;
 
 use kuna_sleigh::kuna_mappedimage::{MappedBytes, MappedLoadImage};
 use kuna_sleigh::loadimage::{section_flags, LoadImage, LoadImageFunc, LoadImageSection};
+use crate::funcextent::ExecutableSections;
 use kuna_analysis::kuna_imageview::{object_architecture, MappedView};
 use kuna_analysis::loadimage_object::{is_arm32_language, ObjectLoadImage, PE_MACHINES};
 use kuna_analysis::loadimage_mz::{is_mz_dos_image, MzImage, MZ_LANGUAGE};
@@ -1603,11 +1604,11 @@ impl ConsoleProgram {
     /// enumerated by `kuna functions`, decompiled fine by `kuna decompile`, and
     /// then silently dropped from the whole-binary run.
     pub fn function_entries_executable(&self) -> Vec<FunctionEntry> {
-        let sections = self.sections();
-        self.function_entries_canonical()
-            .into_iter()
-            .filter(|entry| self.entry_is_executable(entry.addr.get_offset(), &sections))
-            .collect()
+        let mut entries = self.function_entries_canonical();
+        let table = self.sections();
+        let sections = ExecutableSections::new(&table, entries.len());
+        entries.retain(|entry| self.entry_is_executable(entry.addr.get_offset(), &sections));
+        entries
     }
 
     /// Does `entries` hold anything [`Self::function_entries_executable`] would
@@ -1621,25 +1622,29 @@ impl ConsoleProgram {
     /// names and no bodies, which is a total discovery failure that a plain
     /// `is_empty()` reads as a healthy listing.
     pub fn any_executable_entry(&self, entries: &[FunctionEntry]) -> bool {
-        let sections = self.sections();
-        entries
+        // Usually the first body answers this query. Defer sorting until
+        // we know that we have a larger table to filter.
+        let Some((first, rest)) = entries.split_first() else { return false };
+        let table = self.sections();
+        if self.entry_is_executable(first.addr.get_offset(), &ExecutableSections::Direct(&table)) {
+            return true;
+        }
+        let sections = ExecutableSections::new(&table, rest.len());
+        rest
             .iter()
             .any(|entry| self.entry_is_executable(entry.addr.get_offset(), &sections))
     }
 
     /// The per-entry half of [`Self::function_entries_executable`], with the
     /// section table hoisted out so a whole inventory costs one loader walk.
-    fn entry_is_executable(&self, vma: u64, sections: &[(u64, u64, u32)]) -> bool {
+    fn entry_is_executable(&self, vma: u64, sections: &ExecutableSections<'_>) -> bool {
         if !self.is_body_entry(vma) {
             return false;
         }
         if self.is_declared_entry(vma) {
             return true;
         }
-        sections.is_empty()
-            || sections.iter().any(|&(start, size, flags)| {
-                flags & section_flags::CODE != 0 && vma >= start && vma - start < size
-            })
+        sections.contains(vma)
     }
 
     /// Does `vma` fall inside an import pointer slot — a word the run-time
@@ -2145,7 +2150,8 @@ impl ConsoleProgram {
     /// same-named definitions in different code sections of a relocatable object
     /// are both executable, and picking either would be a guess.
     fn lone_executable_candidate(&self, candidates: &[FunctionEntry]) -> Option<FunctionEntry> {
-        let sections = self.sections();
+        let table = self.sections();
+        let sections = ExecutableSections::new(&table, candidates.len());
         let mut executable = candidates
             .iter()
             .filter(|entry| self.entry_is_executable(entry.addr.get_offset(), &sections));
@@ -2156,7 +2162,8 @@ impl ConsoleProgram {
     /// Prefer one symbol-defined body only when every other candidate is a
     /// proven import stub. An analysis-generated name is not that proof.
     fn lone_elf_definition(&self, candidates: &[FunctionEntry]) -> Option<FunctionEntry> {
-        let sections = self.sections();
+        let table = self.sections();
+        let sections = ExecutableSections::new(&table, candidates.len());
         let mut definition = None;
         for entry in candidates {
             let addr = entry.addr.get_offset();

@@ -4840,3 +4840,5 @@ if-then, short-circuit, while-do, do-while and if-goto folds all require it.
 (misplaced_condition)` and reports non-convergence on a hit, so
 `ActionBlockStructure` falls back to `CollapseStructure`, which cannot build
 such a tree. The printer holds the last line (§9).
+
+The region structurer can also recognize long, single-entry chains of one-arm guards. It batches proven folds and compacts consumed components once, preserving fold and interruption order. Natural-loop membership queries reuse a dominator memo local to one head. A switch with a proven common exit transfers the corresponding edges together while preserving order and flags. Finalized large jump tables index the first label and count of each destination block.

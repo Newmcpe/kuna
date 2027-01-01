@@ -99,6 +99,126 @@ fn said(pairs: &[(Obj, GlobalVerdict)]) -> BTreeMap<Obj, GlobalVerdict> {
     pairs.iter().cloned().collect()
 }
 
+#[test]
+fn disputed_snapshots_see_only_the_objects_known_at_seed_time() {
+    let mut ledger = Ledger::default();
+    let (a, b) = (Obj::Table(1), Obj::Table(2));
+    let empty = ledger.disputed.clone();
+    ledger.file(1, said(&[(a, GlobalVerdict::Scalar)]));
+    let first = ledger.disputed.clone();
+    ledger.file(1, said(&[(a, GlobalVerdict::Scalar), (b, GlobalVerdict::Scalar)]));
+    ledger.file(1, said(&[]));
+    assert!(Rc::ptr_eq(&first.first, &ledger.disputed.first));
+    assert!(!empty.contains(a));
+    assert!(first.contains(a) && !first.contains(b));
+    assert!(ledger.disputed.contains(a) && ledger.disputed.contains(b));
+    assert!(ledger.reported.is_empty());
+}
+
+#[test]
+fn seeded_signs_survive_replacements_removals_and_new_objects() {
+    let (a, b) = (Obj::Held(1), Obj::Table(1));
+    let mut ledger = Ledger::default();
+    let empty = ledger.settled.clone();
+    ledger.file(1, said(&[(a, typed("4:int", Some(true), true))]));
+    let first = ledger.settled.clone();
+    ledger.file(2, said(&[(b, typed("2:int", Some(true), true))]));
+    ledger.file(1, said(&[(a, typed("4:int", Some(false), true))]));
+    let changed = ledger.settled.clone();
+    ledger.file(1, said(&[(a, GlobalVerdict::Scalar)]));
+    let removed = ledger.settled.clone();
+    ledger.file(1, said(&[(a, typed("1:int", Some(true), true))]));
+    ledger.file(1, said(&[(a, typed("1:int", Some(true), true))]));
+    assert!(Rc::ptr_eq(&first.history, &ledger.settled.history));
+    assert_eq!(ledger.settled.history.borrow()[&a].len(), 4);
+    assert_eq!(empty.get(a), None);
+    assert_eq!(first.get(a), Some(("4:int".into(), true)));
+    assert_eq!(first.get(b), None);
+    assert_eq!(changed.get(a), Some(("4:int".into(), false)));
+    assert_eq!(changed.get(b), Some(("2:int".into(), true)));
+    assert_eq!(removed.get(a), None);
+    assert_eq!(ledger.settled.get(a), Some(("1:int".into(), true)));
+}
+
+#[test]
+fn a_retracted_object_keeps_its_last_settled_sign_until_another_report() {
+    let obj = Obj::Held(5);
+    let mut ledger = Ledger::default();
+    for i in 0..16 {
+        ledger.file(i, said(&[(obj, typed("4:int", Some(true), true))]));
+    }
+    for i in 0..16 {
+        ledger.file(i, said(&[]));
+    }
+    assert!(ledger.verdicts[&obj].votes.is_empty());
+    assert_eq!(ledger.settled(obj), Some(true));
+    ledger.file(17, said(&[(obj, typed("4:int", Some(false), true))]));
+    assert_eq!(ledger.settled(obj), Some(false));
+    assert!(!ledger.disputed.contains(obj));
+}
+
+#[test]
+fn incremental_tallies_match_full_decisions_during_replacements() {
+    let votes = [
+        typed("a", Some(true), false), typed("a", Some(false), false),
+        typed("a", None, false), typed("b", Some(false), true),
+        typed("b", None, true), claimed("b", Some(true)), claimed("a", None),
+        GlobalVerdict::Refused, GlobalVerdict::Conflict, GlobalVerdict::Scalar,
+    ];
+    let objects = [Obj::Held(1), Obj::Table(1), Obj::Table(2)];
+    let mut ledger = Ledger::default();
+    let mut full = BTreeMap::<Obj, BTreeMap<u64, GlobalVerdict>>::new();
+    let mut signs = Signs::new();
+    let mut disputed = BTreeSet::new();
+    for step in 0..512usize {
+        let me = (step % 19) as u64;
+        let mut report = BTreeMap::new();
+        for (i, &g) in objects.iter().enumerate() {
+            if step >= 19 && (step + i) % 7 == 0 {
+                continue;
+            }
+            // Replace one vote at a time, including transitions away from
+            // a veto, conflicting evidence and claims without typed users.
+            let vote = &votes[(step / 19 + i) % votes.len()];
+            report.insert(g, vote.clone());
+        }
+        for per in full.values_mut() {
+            per.remove(&me);
+        }
+        ledger.file(me, report.clone());
+        for (g, vote) in report {
+            let per = full.entry(g).or_default();
+            per.insert(me, vote);
+            let decision = decide_object(g, per);
+            let typed = per.values().filter(|v| matches!(v, GlobalVerdict::Typed { .. } | GlobalVerdict::Conflict)).count();
+            let reject = conflicted(g, per) || (typed > 0 && decision.block.len() == typed);
+            if let Some(tally) = &ledger.verdicts[&g].tally {
+                assert_eq!(tally.summary(), (reject, decision.settled.clone()), "step {step} {g:?}");
+            }
+            if reject {
+                disputed.insert(g);
+            }
+            match decision.settled {
+                Some(s) => { signs.insert(g, s); }
+                None => { signs.remove(&g); }
+            }
+        }
+        for (&g, per) in &full {
+            assert_eq!(ledger.verdicts[&g].votes, *per);
+            assert_eq!(ledger.disputed.contains(g), disputed.contains(&g));
+            assert_eq!(ledger.settled.get(g).as_ref(), signs.get(&g));
+        }
+    }
+    let mut redo = BTreeSet::new();
+    for (&g, per) in &full {
+        let decision = decide_object(g, per);
+        redo.extend(decision.block);
+        redo.extend(decision.adopt.into_iter().map(|(owner, _, _)| owner));
+    }
+    assert_eq!(ledger.disagreements(), redo);
+    assert!(ledger.disagreements().is_empty());
+}
+
 /// A global every function that says something about agrees on is left typed;
 /// one another function reads at another width is blocked for, and redone in,
 /// exactly the functions that typed it.

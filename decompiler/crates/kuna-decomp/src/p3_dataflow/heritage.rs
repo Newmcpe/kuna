@@ -1045,7 +1045,7 @@ pub struct Heritage {
     global_load_guards: usize,
     /// (kuna `indexaliasguard global`) This pass's `LOAD`s from one space, keyed
     /// by the space's index.
-    global_loads: Option<(int4, Vec<(crate::context::OpId, Option<(u64, u64)>)>)>,
+    global_loads: Option<(int4, usize, Vec<(crate::context::OpId, Option<(u64, u64)>)>)>,
     /// (kuna `indexaliasguard global`) The global ranges guarded in this pass,
     /// as `(space, first byte, last byte)`.
     global_load_ranges: Vec<(Rc<AddrSpace>, u64, u64)>,
@@ -3671,8 +3671,8 @@ impl Heritage {
         if self.global_stores.as_ref().map(|c| c.0) != Some(index) {
             self.global_stores = Some((index, stores_into(fd, &spc, store_space_from_const)));
         }
-        let stores = self.global_stores.as_ref().map(|c| c.1.clone()).unwrap_or_default();
-        let guarded = self.global_store_guards + stores.len() <= GLOBAL_STORE_BUDGET;
+        let stores = &self.global_stores.as_ref().unwrap().1;
+        let guarded = stores.len() <= GLOBAL_STORE_BUDGET - self.global_store_guards;
         if persist {
             self.global_store_ranges.push((index, lo, lo.wrapping_add(size as u64), guarded));
         }
@@ -3680,7 +3680,7 @@ impl Heritage {
             return;
         }
         self.global_store_guards += stores.len();
-        for op in stores {
+        for &op in stores {
             let indop = super::kuna_renamereads::new_indirect(
                 fd, op, addr, size, pcodeop_flags::indirect_store, &mut self.rename_reads, &mut self.guard_iops,
             );
@@ -3756,6 +3756,9 @@ impl Heritage {
         use crate::kuna_indexaliasguard::{loads_from, GLOBAL_LOAD_BUDGET};
         use kuna_num::opcodes::OpCode;
 
+        if self.global_load_guards >= GLOBAL_LOAD_BUDGET {
+            return;
+        }
         let writes = write
             .iter()
             .filter(|&&w| {
@@ -3765,6 +3768,7 @@ impl Heritage {
                     .and_then(|d| fd.obank().get(d))
                     .is_some_and(|d| d.code() != OpCode::CPUI_INDIRECT)
             })
+            .take(2)
             .count();
         if writes < 2 {
             return;
@@ -3772,21 +3776,18 @@ impl Heritage {
         let spc = addr.get_space().expect("guard_global_loads: addr space").clone();
         let index = spc.get_index();
         if self.global_loads.as_ref().map(|c| c.0) != Some(index) {
-            self.global_loads = Some((index, loads_from(fd, &spc, store_space_from_const)));
+            let loads = loads_from(fd, &spc, store_space_from_const);
+            let unconditional = loads.iter().filter(|(_, bytes)| bytes.is_none()).count();
+            self.global_loads = Some((index, unconditional, loads));
         }
         let lo = addr.get_offset();
         let hi = lo.wrapping_add(size as u64);
-        let loads: Vec<crate::context::OpId> = self
-            .global_loads
-            .as_ref()
-            .map(|c| {
-                c.1.iter()
-                    .filter(|(_, bytes)| bytes.is_none_or(|(a, b)| a < hi && lo < b))
-                    .map(|&(op, _)| op)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if loads.is_empty() || self.global_load_guards + loads.len() > GLOBAL_LOAD_BUDGET {
+        let (_, unconditional, candidates) = self.global_loads.as_ref().unwrap();
+        let remaining = GLOBAL_LOAD_BUDGET - self.global_load_guards;
+        let Some(loads) = global_load_candidates(candidates, *unconditional, lo, hi, remaining) else {
+            return;
+        };
+        if loads.is_empty() {
             return;
         }
         self.global_load_guards += loads.len();
@@ -6986,6 +6987,30 @@ fn typeop_skeleton(opc: kuna_num::opcodes::OpCode) -> crate::context::TypeOp {
     crate::typeop::seam_type_op_for(opc)
 }
 
+/// Reject a whole range without spending any guard budget. Keep accepted
+/// loads in their original order, and stop scanning as soon as it cannot fit.
+fn global_load_candidates(
+    candidates: &[(crate::context::OpId, Option<(u64, u64)>)],
+    unconditional: usize,
+    lo: u64,
+    hi: u64,
+    remaining: usize,
+) -> Option<Vec<crate::context::OpId>> {
+    if unconditional > remaining {
+        return None;
+    }
+    let mut loads = Vec::new();
+    for &(op, bytes) in candidates {
+        if bytes.is_none_or(|(a, b)| a < hi && lo < b) {
+            if loads.len() == remaining {
+                return None;
+            }
+            loads.push(op);
+        }
+    }
+    Some(loads)
+}
+
 /// The address space a `CPUI_LOAD`/`CPUI_STORE` space-id constant names (C++
 /// `Varnode::getSpaceFromConst`).  kuna stores the space-manager index in the
 /// constant rather than a raw pointer, so an out-of-range value (a hand-built
@@ -7093,6 +7118,19 @@ mod tests {
         )))
         .unwrap();
         m
+    }
+
+    #[test]
+    fn global_load_budget_keeps_exact_matches_and_rejects_entire_range() {
+        let mut fd = build_fd();
+        let entry = fd.get_address().clone();
+        let ids: Vec<_> = (0..5).map(|_| fd.new_op(2, entry.clone())).collect();
+        let loads = vec![(ids[0], None), (ids[1], Some((0, 4))), (ids[2], Some((4, 8))),
+            (ids[3], None), (ids[4], Some((3, 5)))];
+        assert_eq!(super::global_load_candidates(&loads, 2, 0, 4, 3), None);
+        assert_eq!(super::global_load_candidates(&loads, 2, 0, 4, 4), Some(vec![ids[0], ids[1], ids[3], ids[4]]));
+        assert_eq!(super::global_load_candidates(&loads, 2, 8, 12, 2), Some(vec![ids[0], ids[3]]));
+        assert_eq!(super::global_load_candidates(&loads, 2, 8, 12, 1), None);
     }
 
     fn build_fd() -> Funcdata {

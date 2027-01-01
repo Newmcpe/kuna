@@ -82,7 +82,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::listing::{Listing, RefKind};
-use crate::noreturn_propagate::{goes_on, proven_no_return, tracing, Resumption, ReturnSites, Verdict};
+use crate::noreturn_propagate::{goes_on, infer_noreturn, proven_no_return, tracing, Ends, Resumption, ReturnSites, Verdict};
 use crate::pass::{AnalysisCtx, AnalysisOutput, AnalysisPass, NoReturnFact, NoReturnRefusal, Phase};
 
 pub mod kuna_discstrict;
@@ -175,13 +175,39 @@ fn call_site_has_no_fallthrough(listing: &Listing, call_vma: u64, callee: u64, s
 
 /// Count the call sites of `callee` that show no valid fall-through (the evidence
 /// tally over `refs_to(callee)` Call edges — Ghidra's `getNoReturnIndices`).
-fn no_fallthrough_evidence(listing: &Listing, callee: u64, stated: &dyn Fn(u64) -> bool) -> usize {
+fn no_fallthrough_evidence(
+    listing: &Listing,
+    callee: u64,
+    stated: &dyn Fn(u64) -> bool,
+    limit: usize,
+) -> usize {
     listing
         .refs_to(callee)
         .iter()
         .filter(|r| r.kind == RefKind::Call)
         .filter(|r| call_site_has_no_fallthrough(listing, r.from, callee, stated))
+        .take(limit)
         .count()
+}
+
+/// Caller evidence is independent of the growing terminal set. Stop at
+/// the threshold and remember large reference lists across judgments.
+fn has_evidence(
+    listing: &Listing,
+    callee: u64,
+    stated: &dyn Fn(u64) -> bool,
+    cache: &mut BTreeMap<u64, bool>,
+) -> bool {
+    let refs = listing.refs_to(callee);
+    if refs.len() < EVIDENCE_THRESHOLD {
+        return false;
+    }
+    let tally = || no_fallthrough_evidence(listing, callee, stated, EVIDENCE_THRESHOLD) == EVIDENCE_THRESHOLD;
+    if refs.len() <= 8 {
+        tally()
+    } else {
+        *cache.entry(callee).or_insert_with(tally)
+    }
 }
 
 /// Is `callee` skippable — already modeled no-return / call-fixup'd, already
@@ -218,7 +244,7 @@ fn skip_callee(listing: &Listing, callee: u64, terminal: &BTreeSet<u64>) -> bool
 fn last_act_is_terminal_call(
     listing: &Listing,
     entry: u64,
-    terminal: &BTreeSet<u64>,
+    terminal: Ends<'_>,
     stated: &dyn Fn(u64) -> bool,
 ) -> bool {
     let next = listing.next_function_after(entry).map(|f| f.entry);
@@ -272,87 +298,57 @@ fn discover_noreturn(
     returns: &ReturnSites,
     stated: &dyn Fn(u64) -> bool,
 ) -> (Vec<NoReturnFact>, Vec<NoReturnRefusal>) {
-    let mut discovered: BTreeMap<u64, NoReturnFact> = BTreeMap::new();
-    let mut refused: BTreeMap<u64, &'static str> = BTreeMap::new();
-    // The "already no-return" anchor set: the Known-seeded functions plus
-    // everything discovered so far. A call to one of these is a no-fall-through
-    // site for its caller (rule 2 reads this).
-    let mut terminal: BTreeSet<u64> = listing
-        .functions()
-        .filter(|(_, f)| f.has_no_return)
-        .map(|(&entry, _)| entry)
-        .collect();
+    // As in propagation, short runs never allocate a dependency index.
+    discover_with_index_from(listing, excluded, resume, returns, stated, 3)
+}
 
-    // Candidate functions: every discovered function entry (rule 1 needs a callee
-    // with Call edges; rule 2 needs any function with a terminal call). Collected
-    // once; the worklist re-scans them each sweep.
+fn discover_with_index_from(
+    listing: &Listing,
+    excluded: &BTreeSet<u64>,
+    resume: &Resumption,
+    returns: &ReturnSites,
+    stated: &dyn Fn(u64) -> bool,
+    index_from: usize,
+) -> (Vec<NoReturnFact>, Vec<NoReturnRefusal>) {
     // A fact inferred about the local body would also reach callers through
     // its dynamically bound slot. Only an explicit prototype applies there.
     let candidates: Vec<u64> = listing.functions().map(|(&entry, _)| entry)
         .filter(|entry| !excluded.contains(entry))
         .collect();
-    let trace = tracing();
-
-    // Fixpoint: keep sweeping while a sweep concludes a new no-return function. The
-    // `terminal` set growing each round is what lets rule 2 converge. Bounded by
-    // the candidate count (each sweep only adds; a candidate is concluded once).
-    let mut changed = true;
-    let mut sweeps = 0usize;
-    let max_sweeps = candidates.len() + 2;
-    while changed && sweeps < max_sweeps {
-        changed = false;
-        sweeps += 1;
-        for &entry in &candidates {
-            if skip_callee(listing, entry, &terminal) {
-                continue;
-            }
+    let mut evidence = BTreeMap::new();
+    let result = infer_noreturn(
+        listing, &candidates, index_from, "disc",
+        |entry, terminal| skip_callee(listing, entry, terminal),
+        |entry, ends| {
             // Rule 1: direct call-site evidence, for a body no exception resumes.
-            let next = listing.next_function_after(entry).map(|f| f.entry);
-            let (verdict, rule) = if no_fallthrough_evidence(listing, entry, stated) >= EVIDENCE_THRESHOLD {
+            if has_evidence(listing, entry, stated, &mut evidence) {
+                let next = listing.next_function_after(entry).map(|f| f.entry);
                 match resume.any_in(listing, entry, next) {
                     None => (Verdict::NoReturn, "evidence"),
                     // The walk may still prove what the evidence alone cannot, and
                     // tables that do not say leave the evidence as it is.
-                    Some(reason) => match proven_no_return(listing, entry, &terminal, resume, returns) {
+                    Some(reason) => match proven_no_return(listing, entry, ends, resume, returns) {
                         Verdict::NoReturn | Verdict::Endless => (Verdict::NoReturn, "evidence+walk"),
                         _ if goes_on(reason) => (Verdict::Refused(reason), "evidence"),
                         _ => (Verdict::NoReturn, "evidence"),
                     },
                 }
-            } else if last_act_is_terminal_call(listing, entry, &terminal, stated) {
-                // Rule 2, checked by the walk.
-                (proven_no_return(listing, entry, &terminal, resume, returns), "promotion")
+            } else if last_act_is_terminal_call(listing, entry, ends, stated) {
+                // Rule 2 needs a proof. Only propagation judges a loop with
+                // its callers, so discovery cannot promote it here.
+                let verdict = match proven_no_return(listing, entry, ends, resume, returns) {
+                    Verdict::Endless => Verdict::MayReturn,
+                    other => other,
+                };
+                (verdict, "promotion")
             } else {
                 (Verdict::MayReturn, "")
-            };
-            match verdict {
-                Verdict::NoReturn => {
-                    let name = listing
-                        .function_at(entry)
-                        .and_then(|f| f.name.clone())
-                        .unwrap_or_else(|| format!("sub_{entry:x}"));
-                    if trace {
-                        eprintln!("noreturn-rule {entry:#x} disc/{rule}");
-                    }
-                    discovered.insert(entry, NoReturnFact { addr: entry, name });
-                    terminal.insert(entry);
-                    refused.remove(&entry);
-                    changed = true;
-                }
-                Verdict::Refused(reason) => {
-                    refused.insert(entry, reason);
-                }
-                // `noreturn_propagate` judges a loop, with its callers.
-                Verdict::MayReturn | Verdict::Endless => {
-                    refused.remove(&entry);
-                }
             }
-        }
-    }
-
+        },
+    );
     (
-        discovered.into_values().collect(),
-        refused.into_iter().map(|(addr, reason)| NoReturnRefusal { addr, reason }).collect(),
+        result.discovered.into_values().collect(),
+        result.refused.into_iter().map(|(addr, reason)| NoReturnRefusal { addr, reason }).collect(),
     )
 }
 
@@ -361,12 +357,53 @@ mod tests {
     use super::*;
     use crate::listing::{DiscoveredFunction, FlowKind, FlowType, Insn, Reference};
 
-    // The fixpoint convergence + threshold logic is exercised end-to-end by the
-    // cross-crate `verify_noreturn_disc.rs` gate (a real x86-64 fixture with a
-    // custom `die()` wrapper called >=3x). A unit test here would need a hand-built
-    // `Listing`, whose private fields are not constructible outside the `listing`
-    // module; the threshold/predicate are pinned by that e2e + the predicate
-    // helpers below stay tiny and obviously-correct by inspection.
+    #[test]
+    fn indexed_discovery_matches_full_sweeps_and_walk_dependencies() {
+        // The last callee wins by evidence alone. Its wrappers run in
+        // both address directions. Only the reach walk (a jump, not the
+        // evidence call) makes 0x60 and 0x80 depend on 0x100.
+        let chain = [0x100, 0x400, 0x200, 0x300, 0x500, 0x600, 0x700, 0x800, 0x900];
+        let funcs = chain.iter().copied().chain([0x50, 0x60, 0x80]).map(|entry| DiscoveredFunction {
+            entry, name: None, from_symbol: true, has_no_return: entry == 0x50, call_fixup: None,
+        }).collect();
+        let call = |addr, to| Insn {
+            addr, len: 1, call_count: 1, fall_through: None, flows: vec![to],
+            flow: FlowType { is_call: true, ..FlowType::default() },
+            mnemonic: "CALL".into(), operands: String::new(), pcode: None,
+        };
+        let mut insns: Vec<_> = chain.windows(2).map(|p| call(p[0], p[1])).collect();
+        for addr in [0x60, 0x80] {
+            let mut branch = call(addr, 0x100);
+            branch.call_count = 0;
+            branch.flow = FlowType { is_jump: true, is_computed: addr == 0x60, ..FlowType::default() };
+            insns.push(branch);
+            insns.push(call(addr + 1, 0x50));
+        }
+        let mut refs = Vec::new();
+        for from in 0xa00..0xa09 {
+            insns.push(call(from, 0x900));
+            refs.push(Reference { from, to: 0x900, kind: RefKind::Call, op_index: None });
+        }
+        let listing = Listing::from_model_for_test(insns, funcs, Vec::new(), vec![(0, 0x1000)])
+            .with_refs_for_test(refs);
+        for excluded in [BTreeSet::new(), BTreeSet::from([0x300])] {
+            let run = |start| discover_with_index_from(
+                &listing, &excluded, &Resumption::none(), &ReturnSites::none(), &|_| false, start,
+            );
+            let full = run(usize::MAX);
+            if excluded.is_empty() {
+                assert_eq!(full.0.len(), chain.len() + 1);
+                assert_eq!(full.0[0].addr, 0x80);
+                assert_eq!(full.1.len(), 1);
+                assert_eq!(full.1[0].addr, 0x60);
+            } else {
+                assert_eq!(full.0.len(), 5);
+                assert!(full.1.is_empty());
+            }
+            assert_eq!(run(1), full);
+            assert_eq!(run(3), full);
+        }
+    }
 
     #[test]
     fn threshold_is_three() {
@@ -402,7 +439,11 @@ mod tests {
         refs.extend(pieces.iter().map(|&from| refer(from, from + 5, RefKind::Code)));
         edit(&mut funcs, &mut refs);
         let listing = Listing::from_model_for_test(pieces.map(call).to_vec(), funcs, Vec::new(), vec![(0, 0x1000)]);
-        no_fallthrough_evidence(&listing.with_refs_for_test(refs), 0x900, &|entry| stated.contains(&entry))
+        let listing = listing.with_refs_for_test(refs);
+        let is_stated = |entry| stated.contains(&entry);
+        let count = no_fallthrough_evidence(&listing, 0x900, &is_stated, usize::MAX);
+        assert_eq!(has_evidence(&listing, 0x900, &is_stated, &mut BTreeMap::new()), count >= EVIDENCE_THRESHOLD);
+        count
     }
 
     #[test]

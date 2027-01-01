@@ -6097,3 +6097,5 @@ p-code operations back, stopping at a call, a branch or a partial write. If it d
 not, the call keeps the prototype `void (unsigned int size)` with the size in EAX
 and pops its return address alone, so the frame keeps its offsets and the size is
 printed. A probe a symbol names takes the fixup at every call.
+
+Call specifications retain their ordered vector for prototype recovery. Once a function has more than 32 calls, operation lookups reuse a lazily built index. Appending a call updates the index. Changes to the vector order invalidate it. Mutable access can replace a specification, so the index checks exposed entries before the next lookup.

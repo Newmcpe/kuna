@@ -163,6 +163,23 @@ pub struct DirectiveSymbol {
     pub resized: Option<int4>,
 }
 
+/// Index the first call specification for each operation.
+struct CallSpecIndex {
+    by_op: crate::kuna_fasthash::FxHashMap<OpId, int4>,
+    exposed: Vec<(int4, OpId)>,
+}
+
+impl CallSpecIndex {
+    fn new(calls: &[FuncCallSpecs]) -> Self {
+        let mut by_op = crate::kuna_fasthash::FxHashMap::default();
+        by_op.reserve(calls.len());
+        for (i, call) in calls.iter().enumerate() {
+            by_op.entry(call.get_op()).or_insert(i as int4);
+        }
+        Self { by_op, exposed: Vec::new() }
+    }
+}
+
 /// (kuna `structheadless`) Per-function state of the headless-record rule.
 #[derive(Default)]
 struct HeadlessState {
@@ -564,6 +581,8 @@ pub struct Funcdata {
     /// *is* that pointer; here the entries live inline and the offset is the
     /// vector index (the faithful equivalent — see `newVarnodeCallSpecs`).
     qlst: Vec<FuncCallSpecs>,
+    call_spec_index: std::cell::RefCell<Option<CallSpecIndex>>,
+    call_spec_queries: std::cell::Cell<u8>,
     /// Proofs belong to this entry's flow only, and are rebuilt after clear/restart.
     pub(crate) ppc32_pic_calls: std::collections::BTreeMap<u64, crate::kuna_ppc32piccalls::CallBinding>,
     /// (kuna tailform) Where flow warned that a call does not return.
@@ -1000,13 +1019,15 @@ pub struct Funcdata {
     /// (kuna `elemptr`) The globals this function must not type as element
     /// pointers: another function of the batch disagrees about them.
     kuna_elemptr_blocked: Option<std::rc::Rc<std::collections::BTreeSet<crate::kuna_elemptr::Obj>>>,
+    /// Shared batch disputes visible when this function was seeded.
+    kuna_elemptr_batch_disputes: Option<crate::kuna_elemptr::Disputed>,
     /// (kuna `elemptr`) The sign this function reads an object's elements at,
     /// where its own choice was only the default and another function's rests
     /// on evidence.
     kuna_elemptr_adopt: Option<std::rc::Rc<crate::kuna_elemptr::Signs>>,
     /// (kuna `elemptr`) The element signs evidence has settled in the batch so
     /// far; this function reads them where its own sign is only the default.
-    kuna_elemptr_settled: Option<std::rc::Rc<crate::kuna_elemptr::Signs>>,
+    kuna_elemptr_settled: Option<crate::kuna_elemptr::SignSource>,
     /// (kuna `elemptr`) What this function's last type pass said about each
     /// global and table.
     kuna_elemptr_verdicts:
@@ -1248,6 +1269,8 @@ impl Funcdata {
             high_bank: crate::variable::HighVariableBank::new(),
             heritage: crate::heritage::Heritage::new(),
             qlst: Vec::new(),
+            call_spec_index: Default::default(),
+            call_spec_queries: std::cell::Cell::new(8),
             ppc32_pic_calls: Default::default(),
             kuna_noreturn_notes: Vec::new(),
             covermerge: None,
@@ -1366,6 +1389,7 @@ impl Funcdata {
             kuna_input_hints: None,
             kuna_calleevote_closed: false,
             kuna_elemptr_blocked: None,
+            kuna_elemptr_batch_disputes: None,
             kuna_elemptr_adopt: None,
             kuna_elemptr_settled: None,
             kuna_elemptr_verdicts: std::cell::RefCell::new(std::collections::BTreeMap::new()),
@@ -2470,6 +2494,11 @@ impl Funcdata {
         blocked: Option<std::rc::Rc<std::collections::BTreeSet<crate::kuna_elemptr::Obj>>>,
     ) {
         self.kuna_elemptr_blocked = blocked;
+        self.kuna_elemptr_batch_disputes = None;
+    }
+
+    pub(crate) fn kuna_set_elemptr_disputed(&mut self, disputed: crate::kuna_elemptr::Disputed) {
+        self.kuna_elemptr_batch_disputes = Some(disputed);
     }
 
     /// (kuna `elemptr`) Set the element signs this function adopts: the ones
@@ -2479,6 +2508,14 @@ impl Funcdata {
         adopt: Option<std::rc::Rc<crate::kuna_elemptr::Signs>>,
         settled: Option<std::rc::Rc<crate::kuna_elemptr::Signs>>,
     ) {
+        self.kuna_set_elemptr_signs(adopt, settled.map(crate::kuna_elemptr::SignSource::Fixed));
+    }
+
+    pub(crate) fn kuna_set_elemptr_signs(
+        &mut self,
+        adopt: Option<std::rc::Rc<crate::kuna_elemptr::Signs>>,
+        settled: Option<crate::kuna_elemptr::SignSource>,
+    ) {
         self.kuna_elemptr_adopt = adopt;
         self.kuna_elemptr_settled = settled;
     }
@@ -2486,14 +2523,14 @@ impl Funcdata {
     /// (kuna `elemptr`) The element shape and sign (`true` signed) this
     /// function reads `obj`'s elements at, when the batch decided it.
     pub fn kuna_elemptr_adopted(&self, obj: crate::kuna_elemptr::Obj) -> Option<(String, bool)> {
-        [&self.kuna_elemptr_adopt, &self.kuna_elemptr_settled]
-            .into_iter()
-            .find_map(|m| m.as_ref().and_then(|a| a.get(&obj).cloned()))
+        self.kuna_elemptr_adopt.as_ref().and_then(|a| a.get(&obj).cloned())
+            .or_else(|| self.kuna_elemptr_settled.as_ref()?.get(obj))
     }
 
     /// (kuna `elemptr`) Is `obj` one this function must not type?
     pub fn kuna_elemptr_blocked(&self, obj: crate::kuna_elemptr::Obj) -> bool {
         self.kuna_elemptr_blocked.as_ref().is_some_and(|b| b.contains(&obj))
+            || self.kuna_elemptr_batch_disputes.as_ref().is_some_and(|d| d.contains(obj))
     }
 
     /// (kuna `elemptr`) Set whether this function may type globals and tables.
@@ -3053,6 +3090,15 @@ impl Funcdata {
     /// Get the i-th call specification mutably (the recovery actions need to
     /// mutate the `ParamActive` trials in place).
     pub fn get_call_specs_mut(&mut self, i: int4) -> &mut FuncCallSpecs {
+        let cached = self.call_spec_index.get_mut();
+        if let Some(index) = cached {
+            if index.exposed.len() >= self.qlst.len() {
+                // Rebuilding once costs no more than checking this many edits.
+                *cached = None;
+            } else {
+                index.exposed.push((i, self.qlst[i as usize].get_op()));
+            }
+        }
         &mut self.qlst[i as usize]
     }
 
@@ -3065,7 +3111,32 @@ impl Funcdata {
     /// so the index lookup is the faithful equivalent.  Returns the matching
     /// `qlst` index, or `None`.
     pub fn get_call_specs_index(&self, op: OpId) -> Option<int4> {
-        self.qlst.iter().position(|fc| fc.get_op() == op).map(|i| i as int4)
+        let scan = || self.qlst.iter().position(|fc| fc.get_op() == op).map(|i| i as int4);
+        if self.qlst.len() <= 32 {
+            return scan();
+        }
+        let mut cached = self.call_spec_index.borrow_mut();
+        if let Some(index) = cached.as_mut() {
+            // Mutable access normally changes only parameters and trials, but
+            // it also allows the caller to replace the entire specification.
+            if index.exposed.drain(..).any(|(i, before)| self.qlst[i as usize].get_op() != before) {
+                *cached = None;
+                self.call_spec_queries.set(0);
+            }
+        }
+        // Parameter finalization can remove and reinsert a spec for each
+        // call. Require repeated lookups before rebuilding a shifted index.
+        if cached.is_none() && self.call_spec_queries.get() < 8 {
+            self.call_spec_queries.set(self.call_spec_queries.get() + 1);
+            return scan();
+        }
+        let index = cached.get_or_insert_with(|| CallSpecIndex::new(&self.qlst));
+        index.by_op.get(&op).copied()
+    }
+
+    fn invalidate_call_spec_index(&mut self) {
+        *self.call_spec_index.get_mut() = None;
+        self.call_spec_queries.set(0);
     }
 
     /// Append a newly-built call specification to the `qlst` (C++
@@ -3073,6 +3144,9 @@ impl Funcdata {
     /// (the \e fspec handle).
     pub fn push_call_specs(&mut self, fc: FuncCallSpecs) -> int4 {
         self.affecting_ops_changed();
+        if let Some(index) = self.call_spec_index.get_mut() {
+            index.by_op.entry(fc.get_op()).or_insert(self.qlst.len() as int4);
+        }
         self.qlst.push(fc);
         (self.qlst.len() - 1) as int4
     }
@@ -3081,6 +3155,8 @@ impl Funcdata {
     /// `funcdata.cc:462`).
     pub fn clear_call_specs(&mut self) {
         self.affecting_ops_changed();
+        self.invalidate_call_spec_index();
+        self.call_spec_queries.set(8);
         self.qlst.clear();
     }
 
@@ -3091,12 +3167,14 @@ impl Funcdata {
     /// forces the take/restore dance here.
     pub fn take_call_specs(&mut self) -> Vec<FuncCallSpecs> {
         self.affecting_ops_changed();
+        self.invalidate_call_spec_index();
         std::mem::take(&mut self.qlst)
     }
 
     /// Restore the `qlst` taken by [`Self::take_call_specs`].
     pub fn restore_call_specs(&mut self, qlst: Vec<FuncCallSpecs>) {
         self.affecting_ops_changed();
+        self.invalidate_call_spec_index();
         self.qlst = qlst;
     }
 
@@ -3112,6 +3190,7 @@ impl Funcdata {
     /// finalized is never looked up cross-call (its trials are resolved).
     pub fn replace_call_specs(&mut self, index: int4) -> FuncCallSpecs {
         self.affecting_ops_changed();
+        self.invalidate_call_spec_index();
         self.qlst.remove(index as usize)
     }
 
@@ -3119,6 +3198,7 @@ impl Funcdata {
     /// same position, restoring index stability for the remaining iterations.
     pub fn restore_call_specs_at(&mut self, index: int4, fc: FuncCallSpecs) {
         self.affecting_ops_changed();
+        self.invalidate_call_spec_index();
         self.qlst.insert(index as usize, fc);
     }
 
@@ -3129,15 +3209,15 @@ impl Funcdata {
     /// erasing the entry does not invalidate the remaining annotation Varnodes.
     pub fn delete_call_spec(&mut self, index: int4) {
         self.affecting_ops_changed();
+        self.invalidate_call_spec_index();
         self.qlst.remove(index as usize);
     }
 
     /// (kuna `tailmerge`) Remove `op`'s call spec without recording a dropped
     /// call: the merged call still runs, through another site.
     pub(crate) fn kuna_forget_call_specs(&mut self, op: OpId) {
-        if let Some(idx) = self.qlst.iter().position(|fc| fc.get_op() == op) {
-            self.affecting_ops_changed();
-            self.qlst.remove(idx);
+        if let Some(idx) = self.get_call_specs_index(op) {
+            self.delete_call_spec(idx);
         }
     }
 
@@ -3156,10 +3236,9 @@ impl Funcdata {
     /// [`Self::get_call_specs_index`]), erasing the entry does not invalidate the
     /// remaining annotation Varnodes.  A no-op if the op has no registered spec.
     pub fn delete_call_specs(&mut self, op: OpId) {
-        if let Some(idx) = self.qlst.iter().position(|fc| fc.get_op() == op) {
+        if let Some(idx) = self.get_call_specs_index(op) {
             self.flags |= funcdata_flags::kuna_dropped_call;
-            self.affecting_ops_changed();
-            self.qlst.remove(idx);
+            self.delete_call_spec(idx);
         }
     }
 
@@ -3193,6 +3272,7 @@ impl Funcdata {
             })
             .collect();
         keyed.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        self.invalidate_call_spec_index();
         self.qlst = keyed.into_iter().map(|(_, _, fc)| fc).collect();
     }
 
@@ -8026,6 +8106,41 @@ mod tests {
 
     fn unk_type() -> Rc<Datatype> {
         Rc::new(Datatype::new(4, type_metatype::TYPE_UNKNOWN))
+    }
+
+    #[test]
+    fn call_spec_lookup_tracks_append_replacement_and_reordering() {
+        let mut fd = build_fd();
+        let addr = fd.get_address().clone();
+        let ids: Vec<_> = (0..70).map(|_| fd.new_op(1, addr.clone())).collect();
+        let check = |fd: &Funcdata| {
+            for &op in &ids {
+                let expected = fd.call_specs().iter().position(|fc| fc.get_op() == op);
+                assert_eq!(fd.get_call_specs_index(op), expected.map(|i| i as int4));
+            }
+        };
+        for &op in &ids[..65] {
+            fd.push_call_specs(FuncCallSpecs::new(op, addr.clone()));
+            check(&fd);
+        }
+        fd.push_call_specs(FuncCallSpecs::new(ids[0], addr.clone()));
+        check(&fd);
+        *fd.get_call_specs_mut(0) = FuncCallSpecs::new(ids[66], addr.clone());
+        check(&fd);
+        let saved = fd.replace_call_specs(3);
+        check(&fd);
+        fd.restore_call_specs_at(3, saved);
+        fd.delete_call_spec(5);
+        check(&fd);
+        let mut list = fd.take_call_specs();
+        check(&fd);
+        list.reverse();
+        fd.restore_call_specs(list);
+        check(&fd);
+        fd.sort_call_specs();
+        check(&fd);
+        fd.clear_call_specs();
+        check(&fd);
     }
 
     #[test]

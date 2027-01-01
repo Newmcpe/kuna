@@ -14337,3 +14337,5 @@ never resume their caller, including their ABI wrappers. Disabling `gobounds`
 leaves the no-return decision to the existing `gonoreturn` analysis facts, so
 turning off both options preserves the original flow for auditing. Similar
 application names and explicit type-assertion panics are outside this list.
+
+The pending indirect tail-call ledger indexes waiting callers and tracks which destinations have been filed and settled. Recording or restoring an affected destination updates its callers. Only ready callers are drained, in the same order as the previous fixpoint.

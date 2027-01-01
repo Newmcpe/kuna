@@ -15384,3 +15384,5 @@ Membership queries use a binary search, including interior and missing addresses
 Executable-function enumeration therefore avoids a full slot-vector scan per
 candidate, while preserving PE/Mach-O import slots inside executable sections and
 caller-declared-entry precedence.
+
+For large disjoint mapped segments, image reads use the sorted segment boundaries. Overlapping mappings preserve their first-match scan. Sorted function inventory extents use a forward span cursor, and executable membership on large section tables uses indexed range queries. The Itanium RTTI pass indexes typeinfo spans and groups sub-vtables by owner while retaining primary/header ordering. No-return discovery tracks failed terminal lookups when its initial sweeps do not converge, and rechecks dependent candidates in address order.

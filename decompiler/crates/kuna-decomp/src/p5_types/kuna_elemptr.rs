@@ -2571,6 +2571,85 @@ impl GlobalVerdict {
     }
 }
 
+/// Disputes only accumulate during a batch. Each seeded function sees the
+/// prefix that existed when it started, even if the caller keeps it alive.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Disputed {
+    first: Rc<std::cell::RefCell<BTreeMap<Obj, usize>>>,
+    len: usize,
+}
+
+impl Disputed {
+    fn insert(&mut self, obj: Obj) {
+        let mut first = self.first.borrow_mut();
+        first.entry(obj).or_insert(self.len);
+        self.len = first.len();
+    }
+
+    pub(crate) fn contains(&self, obj: Obj) -> bool {
+        self.first.borrow().get(&obj).is_some_and(|&index| index < self.len)
+    }
+}
+
+/// One inline value for the usual case, with a history only for objects
+/// whose evidence changed. A removal must hide earlier signs from new readers.
+type SignHistory = smallvec::SmallVec<[(usize, Option<(String, bool)>); 1]>;
+
+/// Only the ledger writes. A seeded body retains its version while the
+/// ledger records new evidence, including evidence from that very body.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Settled {
+    history: Rc<std::cell::RefCell<BTreeMap<Obj, SignHistory>>>,
+    version: usize,
+}
+
+impl Settled {
+    fn update(&mut self, obj: Obj, sign: Option<(String, bool)>) {
+        let exclusive = Rc::strong_count(&self.history) == 1;
+        let mut history = self.history.borrow_mut();
+        if history.get(&obj).and_then(|row| row.last()?.1.as_ref()) == sign.as_ref() {
+            return;
+        }
+        if exclusive && sign.is_none() {
+            history.remove(&obj);
+            return;
+        }
+        let row = history.entry(obj).or_default();
+        if exclusive {
+            row.clear();
+        }
+        self.version += 1;
+        row.push((self.version, sign));
+    }
+
+    fn get(&self, obj: Obj) -> Option<(String, bool)> {
+        let history = self.history.borrow();
+        let row = history.get(&obj)?;
+        let latest = row.last()?;
+        if latest.0 <= self.version {
+            return latest.1.clone();
+        }
+        let end = row.partition_point(|(version, _)| *version <= self.version);
+        row[..end].last()?.1.clone()
+    }
+}
+
+/// Funcdata also accepts a fixed sign map through its public setter.
+#[derive(Debug, Clone)]
+pub(crate) enum SignSource {
+    Fixed(Rc<Signs>),
+    Batch(Settled),
+}
+
+impl SignSource {
+    pub(crate) fn get(&self, obj: Obj) -> Option<(String, bool)> {
+        match self {
+            Self::Fixed(signs) => signs.get(&obj).cloned(),
+            Self::Batch(snapshot) => snapshot.get(obj),
+        }
+    }
+}
+
 /// (kuna `elemptr`) The batch's record of what every function said about every
 /// global and table, and the ones each function must not type.  A global is
 /// typed only where every function of the batch that holds it agrees -- on the
@@ -2591,17 +2670,19 @@ pub struct Ledger {
     /// What each function decompiled so far stated for its callers
     /// ([`state`]), by entry.
     stated: FxHashMap<(int4, uintb), Rc<Stated>>,
-    verdicts: BTreeMap<Obj, BTreeMap<u64, GlobalVerdict>>,
+    verdicts: BTreeMap<Obj, Reports>,
+    /// Only these rows can contain the previous report of a recompiled body.
+    reported: FxHashMap<u64, smallvec::SmallVec<[Obj; 1]>>,
     blocked: BTreeMap<u64, Rc<BTreeSet<Obj>>>,
     adopt: BTreeMap<u64, Rc<Signs>>,
     /// The integer elements evidence has settled so far: a function decompiled
     /// after that reads them at that sign where its own is only the default, so
     /// it is not decompiled twice.
-    settled: Rc<Signs>,
+    settled: Settled,
     /// Objects some function of the batch has already disagreed about: every
     /// function decompiled after that leaves them alone, so only the ones
     /// decompiled before it are decided again.
-    disputed: BTreeSet<Obj>,
+    disputed: Disputed,
 }
 
 /// Start a batch: forget the previous one, and record while the option is on.
@@ -2645,20 +2726,13 @@ pub fn seed(arch: &crate::architecture::Architecture, data: &mut Funcdata) {
         }
     }
     let me = data.get_address().get_offset();
-    let settled = (!ledger.settled.is_empty()).then(|| Rc::clone(&ledger.settled));
-    data.kuna_set_elemptr_adopt(ledger.adopt.get(&me).cloned(), settled);
+    let settled = (ledger.settled.version != 0).then(|| SignSource::Batch(ledger.settled.clone()));
+    data.kuna_set_elemptr_signs(ledger.adopt.get(&me).cloned(), settled);
     let own = ledger.blocked.get(&me);
-    if ledger.disputed.is_empty() {
-        if let Some(b) = own {
-            data.kuna_set_elemptr_blocked(Some(Rc::clone(b)));
-        }
-        return;
+    if own.is_some() || ledger.disputed.len != 0 {
+        data.kuna_set_elemptr_blocked(own.cloned());
+        data.kuna_set_elemptr_disputed(ledger.disputed.clone());
     }
-    let mut all = ledger.disputed.clone();
-    if let Some(b) = own {
-        all.extend(b.iter().copied());
-    }
-    data.kuna_set_elemptr_blocked(Some(Rc::new(all)));
 }
 
 /// File what a decompiled function said about each object, replacing what an
@@ -2700,10 +2774,12 @@ struct Decision {
 /// it, whatever the types?  A scalar use of the name does, and so, for a
 /// global, does a refusal.
 fn conflicted(obj: Obj, per: &BTreeMap<u64, GlobalVerdict>) -> bool {
-    per.values().any(|x| {
-        matches!(x, GlobalVerdict::Scalar | GlobalVerdict::Conflict)
-            || (matches!(obj, Obj::Held(_)) && *x == GlobalVerdict::Refused)
-    })
+    per.values().any(|v| veto(obj, v))
+}
+
+fn veto(obj: Obj, v: &GlobalVerdict) -> bool {
+    matches!(v, GlobalVerdict::Scalar | GlobalVerdict::Conflict)
+        || (matches!(obj, Obj::Held(_)) && *v == GlobalVerdict::Refused)
 }
 
 /// Decide `obj` from the verdicts `per`.  Two elements decided by evidence
@@ -2766,34 +2842,136 @@ fn decide_object(obj: Obj, per: &BTreeMap<u64, GlobalVerdict>) -> Decision {
     d
 }
 
-impl Ledger {
-    /// Replace what the function entered at `me` said about every object.
-    pub(crate) fn file(&mut self, me: u64, said: BTreeMap<Obj, GlobalVerdict>) {
-        for per in self.verdicts.values_mut() {
-            per.remove(&me);
+/// Filing only needs two results of decide_object: whether the whole
+/// object is disputed and which integer sign (if any) is settled. Keep
+/// the actual per-function decisions for the final disagreements walk.
+#[derive(Debug, Default)]
+struct Tally {
+    vetoes: usize,
+    typed: BTreeMap<String, ShapeCount>,
+    firm: BTreeMap<(String, Option<bool>), usize>,
+}
+
+#[derive(Debug, Default)]
+struct ShapeCount {
+    total: usize,
+    without_sign: usize,
+}
+
+impl Tally {
+    fn update(&mut self, obj: Obj, verdict: &GlobalVerdict, adding: bool) {
+        let change = |count: &mut usize| {
+            if adding { *count += 1 } else { *count -= 1 }
+        };
+        let key = match verdict {
+            GlobalVerdict::Typed { elem, signed, firm } => {
+                let count = self.typed.entry(elem.clone()).or_default();
+                change(&mut count.total);
+                if signed.is_none() {
+                    change(&mut count.without_sign);
+                }
+                if count.total == 0 {
+                    self.typed.remove(elem);
+                }
+                if !*firm {
+                    return;
+                }
+                (elem.clone(), *signed)
+            }
+            GlobalVerdict::Claimed { elem, signed } => (elem.clone(), *signed),
+            _ => {
+                if veto(obj, verdict) {
+                    change(&mut self.vetoes);
+                }
+                return;
+            }
+        };
+        if adding {
+            *self.firm.entry(key).or_default() += 1;
+        } else {
+            let count = self.firm.get_mut(&key).expect("reported firm evidence");
+            *count -= 1;
+            if *count == 0 {
+                self.firm.remove(&key);
+            }
         }
+    }
+
+    fn summary(&self) -> (bool, Option<(String, bool)>) {
+        if self.vetoes > 0 || self.typed.is_empty() {
+            return (self.vetoes > 0, None);
+        }
+        match self.firm.len() {
+            // Same-shape defaults can always adopt the eventual majority.
+            0 => (self.typed.len() > 1, None),
+            1 => {
+                let (shape, sign) = self.firm.keys().next().unwrap();
+                // A sole firm integer sign can be adopted by every default of
+                // its shape. A non-integer claim requires an exact match.
+                let compatible = self.typed.get(shape)
+                    .is_some_and(|count| sign.is_some() || count.without_sign != 0);
+                (!compatible, sign.map(|s| (shape.clone(), s)))
+            }
+            _ => (true, None),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Reports {
+    votes: BTreeMap<u64, GlobalVerdict>,
+    tally: Option<Box<Tally>>,
+}
+
+impl Reports {
+    fn remove(&mut self, obj: Obj, me: u64) {
+        let old = self.votes.remove(&me).expect("reported object");
+        if let Some(tally) = &mut self.tally {
+            tally.update(obj, &old, false);
+        }
+    }
+
+    fn insert(&mut self, obj: Obj, me: u64, vote: GlobalVerdict) -> (bool, Option<(String, bool)>) {
+        if let Some(tally) = &mut self.tally {
+            tally.update(obj, &vote, true);
+            self.votes.insert(me, vote);
+            return tally.summary();
+        }
+        self.votes.insert(me, vote);
+        if self.votes.len() <= 8 {
+            let typed = self.votes.values().filter(|v| matches!(v, GlobalVerdict::Typed { .. } | GlobalVerdict::Conflict)).count();
+            let d = decide_object(obj, &self.votes);
+            return (conflicted(obj, &self.votes) || (typed != 0 && d.block.len() == typed), d.settled);
+        }
+        let mut tally = Box::<Tally>::default();
+        for vote in self.votes.values() {
+            tally.update(obj, vote, true);
+        }
+        let summary = tally.summary();
+        self.tally = Some(tally);
+        summary
+    }
+}
+
+impl Ledger {
+    /// Replace only this function's votes. As before, only newly reported
+    /// objects update the settled signs. A dispute lasts the whole batch.
+    pub(crate) fn file(&mut self, me: u64, said: BTreeMap<Obj, GlobalVerdict>) {
+        if let Some(previous) = self.reported.remove(&me) {
+            for g in previous {
+                self.verdicts.get_mut(&g).expect("reported object").remove(g, me);
+            }
+        }
+        if said.is_empty() {
+            return;
+        }
+        self.reported.insert(me, said.keys().copied().collect());
         for (g, v) in said {
-            let per = self.verdicts.entry(g).or_default();
-            per.insert(me, v);
-            // A function decompiled after a dispute leaves the object alone;
-            // only a dispute that blocks everyone who typed it is one.
-            let typed = per.values().filter(|x| matches!(x, GlobalVerdict::Typed { .. } | GlobalVerdict::Conflict)).count();
-            let d = decide_object(g, per);
-            if conflicted(g, per) || (typed > 0 && d.block.len() == typed) {
+            let (disputed, settled) = self.verdicts.entry(g).or_default().insert(g, me, v);
+            if disputed {
                 self.disputed.insert(g);
             }
-            match d.settled {
-                Some(s) => {
-                    if self.settled.get(&g) != Some(&s) {
-                        Rc::make_mut(&mut self.settled).insert(g, s);
-                    }
-                }
-                None => {
-                    if self.settled.contains_key(&g) {
-                        Rc::make_mut(&mut self.settled).remove(&g);
-                    }
-                }
-            }
+            self.settled.update(g, settled);
         }
     }
 
@@ -2802,7 +2980,8 @@ impl Ledger {
     /// functions whose blocked or adopted set grew.
     pub(crate) fn disagreements(&mut self) -> BTreeSet<u64> {
         let mut redo = BTreeSet::new();
-        for (&g, per) in &self.verdicts {
+        for (&g, reports) in &self.verdicts {
+            let per = &reports.votes;
             let d = decide_object(g, per);
             if trace_on() && !d.block.is_empty() {
                 eprintln!("[elemptr] block {:?} for {:x?}: {:?}", g, d.block, per);
@@ -2835,7 +3014,7 @@ impl Ledger {
     /// The sign evidence has settled for `obj` so far.
     #[cfg(test)]
     pub(crate) fn settled(&self, obj: Obj) -> Option<bool> {
-        self.settled.get(&obj).map(|x| x.1)
+        self.settled.get(obj).map(|x| x.1)
     }
 
     /// Is `obj` blocked for the function entered at `me`?

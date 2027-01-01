@@ -2500,7 +2500,7 @@ impl Statements {
             narrow: key.and_then(|k| crate::kuna_narrowret::statement(arch, k)),
             voidret: key.map(|k| crate::kuna_voidret::own_rows(arch, k)).unwrap_or_default(),
             elemptr: key.and_then(|k| crate::kuna_elemptr::statement(arch, k)),
-            callable: key.and_then(|k| arch.kuna_gottailcall.callable.get(&k).copied()),
+            callable: key.and_then(|k| arch.kuna_gottailcall.callable(k)),
             flows: key.and_then(|k| arch.kuna_structflow.summaries.get(&k).cloned()),
             uses: key.and_then(|k| arch.kuna_structflow.uses.get(&k).cloned()),
             callbacks: key.and_then(|k| arch.kuna_callbacktype.by_caller.get(&k).cloned()),
@@ -2520,7 +2520,7 @@ impl Statements {
         crate::kuna_narrowret::restore(arch, k, self.narrow.clone());
         crate::kuna_voidret::restore_rows(arch, k, &self.voidret);
         crate::kuna_elemptr::restore(arch, k, self.elemptr.clone());
-        put_back!(arch.kuna_gottailcall.callable, k, self.callable);
+        arch.kuna_gottailcall.set_callable(k, self.callable);
         put_back!(arch.kuna_structflow.summaries, k, self.flows.clone());
         put_back!(arch.kuna_structflow.uses, k, self.uses.clone());
         put_back!(arch.kuna_callbacktype.by_caller, k, self.callbacks.clone());

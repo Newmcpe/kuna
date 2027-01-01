@@ -5272,3 +5272,5 @@ reads hang on it. Merge copies added after type inference start untyped, so a
 parameter printed `unsigned int a1` read as `(unsigned int)a1 >> 0x18`; voted,
 it reads `a1 >> 0x18`. The variables left undefined are union pieces,
 odd-sized (3, 5, 6, 7 byte) values and returned values.
+
+During serial callee-first decompilation, the global element-type verdict ledger remembers the objects each function reported. Replacement removes only that function's previous reports. Larger collections of verdicts track counts of their type and sign evidence. Each function reads the disputes visible at its seed and its own blocked objects.

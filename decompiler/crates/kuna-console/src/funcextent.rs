@@ -71,10 +71,23 @@ type CodeSpan = (u64, u64);
 /// Split out from the bulk pass so the clip rule is unit-testable without a
 /// loaded [`crate::engine::ConsoleProgram`] — the shape `analyzers/fid/extent.rs`
 /// uses for the same reason.
-fn clip(entry: u64, next: Option<u64>, code: &[CodeSpan]) -> u64 {
-    let Some(&(_, end)) = code.iter().find(|&&(vma, end)| vma <= entry && entry < end) else {
+fn clip(entry: u64, next: Option<u64>, mut code: &[CodeSpan]) -> u64 {
+    clip_ascending(entry, next, &mut code)
+}
+
+/// Keep the first still-live span. Later entries cannot use an expired span,
+/// even with nested sections. Never merge spans here: the first match's end
+/// is the clip bound, not the end of the entire executable region.
+fn clip_ascending(entry: u64, next: Option<u64>, code: &mut &[CodeSpan]) -> u64 {
+    while code.first().is_some_and(|&(_, end)| end <= entry) {
+        *code = &code[1..];
+    }
+    let Some(&(start, end)) = code.first() else {
         return 0;
     };
+    if start > entry {
+        return 0;
+    }
     // The neighbour only tightens the bound when it really is ahead of this
     // entry and inside the same section; a duplicate or out-of-section next
     // entry leaves the section end as the stop.
@@ -147,11 +160,51 @@ pub(crate) fn bound_by_flow(
 
 /// Fill each entry's extent in one pass over an **address-ascending** entry list
 /// (what `function_entries_canonical` builds from its `BTreeMap`).
-pub(crate) fn assign_extents(entries: &mut [crate::engine::FunctionEntry], code: &[CodeSpan]) {
+pub(crate) fn assign_extents(entries: &mut [crate::engine::FunctionEntry], mut code: &[CodeSpan]) {
     for i in 0..entries.len() {
         let entry = entries[i].addr.get_offset();
         let next = entries.get(i + 1).map(|e| e.addr.get_offset());
-        entries[i].size = clip(entry, next, code);
+        entries[i].size = clip_ascending(entry, next, &mut code);
+    }
+}
+
+/// Unlike extent clipping, the body filter admits *any* containing CODE
+/// section, even one whose last byte is at u64::MAX. An absent section
+/// table admits all addresses, a nonempty data-only table admits none.
+pub(crate) enum ExecutableSections<'a> {
+    Direct(&'a [(u64, u64, u32)]),
+    Indexed(Vec<(u64, u64)>),
+}
+
+impl<'a> ExecutableSections<'a> {
+    pub(crate) fn new(sections: &'a [(u64, u64, u32)], entries: usize) -> Self {
+        if sections.len() <= 8 || entries <= 8 {
+            return Self::Direct(sections);
+        }
+        let mut spans: Vec<_> = sections.iter().copied()
+            .filter(|&(_, size, flags)| size != 0 && flags & kuna_sleigh::loadimage::section_flags::CODE != 0)
+            .map(|(start, size, _)| (start, start.saturating_add(size - 1)))
+            .collect();
+        spans.sort_unstable();
+        // Inclusive prefix maxima handle nested and overlapping sections.
+        let mut last = 0;
+        for (_, end) in &mut spans {
+            last = last.max(*end);
+            *end = last;
+        }
+        Self::Indexed(spans)
+    }
+
+    pub(crate) fn contains(&self, vma: u64) -> bool {
+        match self {
+            Self::Direct(sections) => sections.is_empty() || sections.iter().any(|&(start, size, flags)| {
+                flags & kuna_sleigh::loadimage::section_flags::CODE != 0 && vma >= start && vma - start < size
+            }),
+            Self::Indexed(spans) => {
+                let i = spans.partition_point(|&(start, _)| start <= vma);
+                i > 0 && vma <= spans[i - 1].1
+            }
+        }
     }
 }
 
@@ -160,6 +213,35 @@ mod tests {
     use super::*;
 
     const TEXT: &[CodeSpan] = &[(0x1000, 0x1100)];
+
+    #[test]
+    fn ascending_clips_match_first_containing_section() {
+        let spans = [(4, 20), (4, 23), (7, 9), (12, 31), (33, 38), (38, 41)];
+        let mut remaining = spans.as_slice();
+        for entry in 0..45 {
+            for next in [None, Some(entry), Some(entry + 2), Some(entry + 20)] {
+                let expected = spans.iter().find(|&&(a, b)| a <= entry && entry < b)
+                    .map_or(0, |&(_, b)| next.filter(|&n| n > entry).unwrap_or(b).min(b) - entry);
+                assert_eq!(clip_ascending(entry, next, &mut remaining), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn executable_index_matches_unsorted_section_table() {
+        use kuna_sleigh::loadimage::section_flags::CODE;
+        let mut sections = vec![(5, 70, CODE), (5, 1, CODE), (14, 3, CODE), (90, 0, CODE),
+                                (100, 8, CODE), (u64::MAX - 2, 8, CODE)];
+        sections.extend([(0, 1000, 0); 12]);
+        sections.reverse();
+        for table in [sections, vec![(0, 1000, 0); 12], vec![]] {
+            let index = ExecutableSections::new(&table, 32);
+            let reference = ExecutableSections::Direct(&table);
+            for addr in (0..120).rev().chain([u64::MAX, u64::MAX - 2, u64::MAX - 3]) {
+                assert_eq!(index.contains(addr), reference.contains(addr));
+            }
+        }
+    }
 
     #[test]
     fn clips_at_the_next_entry() {

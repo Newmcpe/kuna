@@ -736,6 +736,65 @@ fn kept_row_loads_follow_the_sanity_truncation_and_the_dispatched_cut_rows() {
 }
 
 #[test]
+fn switch_index_ranges_match_scans_through_edits_and_reordered_edges() {
+    let mut fd = build_fd();
+    let root = fd.bblocks_root_pub();
+    let parent = fd.bblocks_mut().new_block_basic(root);
+    let extra = fd.bblocks_mut().new_block_basic(root);
+    let jump = mk_op(&mut fd, 1, 0x1000, OpCode::CPUI_BRANCHIND);
+    fd.op_insert_end(jump, parent);
+    let addr = Address::new(ram_space(&fd), 0x1120);
+    fd.set_basic_block_range(extra, &addr, &addr);
+    for pos in 0..43 {
+        let b = fd.bblocks_mut().new_block_basic(root);
+        if pos == 1 {
+            fd.bblocks_mut().add_edge(extra, b);
+        }
+        fd.bblocks_mut().add_edge(parent, b);
+    }
+    let check = |fd: &Funcdata, jt: &JumpTable| {
+        let switch = fd.bblocks_ref().block(parent);
+        for pos in 0..switch.size_out() {
+            let b = switch.get_out(pos);
+            let indices: Vec<_> = jt.block2addr.iter()
+                .filter(|pair| pair.block_position == pos).map(|pair| pair.address_index).collect();
+            assert_eq!(jt.num_indices_by_block(fd, b).unwrap(), indices.len() as int4);
+            assert_eq!(jt.kuna_indices_by_block(fd, b).unwrap(), indices);
+            for i in -1..=indices.len() as int4 {
+                assert_eq!(jt.get_index_by_block(fd, b, i).ok(), indices.get(i as usize).copied());
+            }
+        }
+        assert!(jt.num_indices_by_block(fd, parent).is_err());
+    };
+    let mut jt = JumpTable::new(addr.clone());
+    jt.indirect = Some(jump);
+    for i in 0..103 {
+        // Repeated destinations in non-position order, with gaps at both ends.
+        jt.kuna_push_entry(addr.clone(), 1 + (i * 13 % 19) * 2, i as u64);
+    }
+    check(&fd, &jt);
+    assert!(jt.indexed_entries(1).is_none());
+    jt.kuna_finalize(7);
+    check(&fd, &jt);
+    assert!(jt.indexed_entries(1).is_some());
+    fd.bblocks_mut().swap_edges(parent);
+    check(&fd, &jt);
+    jt.kuna_push_entry(addr.clone(), 2, 777);
+    check(&fd, &jt);
+    jt.kuna_finalize(7);
+    check(&fd, &jt);
+    jt.add_block_to_switch(&fd, extra, NO_LABEL).unwrap();
+    fd.bblocks_mut().add_edge(parent, extra);
+    check(&fd, &jt);
+    jt.kuna_push_entry(addr, int4::MAX, 778);
+    jt.kuna_finalize(7);
+    assert!(jt.indexed_entries(1).is_none());
+    check(&fd, &jt);
+    jt.clear();
+    assert!(jt.block_offsets.get().is_none());
+}
+
+#[test]
 fn default_addresses_follow_the_default_block() {
     let m = build_manager();
     let ram = ram_of(&m);

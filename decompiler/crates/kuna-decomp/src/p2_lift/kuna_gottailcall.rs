@@ -85,11 +85,15 @@ pub struct Callee {
 pub struct Ledger {
     /// Set by the callee-first driver for the length of its run.
     pub recording: bool,
-    /// Functions a tail call to loses nothing.
-    pub callable: BTreeMap<Key, Callee>,
+    /// Functions a tail call to loses nothing. Update through `set_callable`
+    /// so callers waiting on the function see its filing or withdrawal.
+    callable: BTreeMap<Key, Callee>,
     /// Per callee, the callers that followed a one-destination table into it
     /// before it was filed.
-    pub waiting: BTreeMap<Key, BTreeSet<Key>>,
+    waiting: BTreeMap<Key, BTreeSet<Key>>,
+    /// The other direction of `waiting`, with the eligibility of each caller.
+    pending: BTreeMap<Key, Pending>,
+    ready: BTreeSet<Key>,
     /// `(caller, callee)` tail calls [`callable`] allowed in a decompile
     /// [`record`] has not yet checked.
     pub taken: RefCell<BTreeSet<(Key, Key)>>,
@@ -107,11 +111,29 @@ pub struct Ledger {
     /// table, so the finished function no longer shows it.
     pub followed: RefCell<BTreeSet<(Key, Key)>>,
     /// `(caller, callee)` tail calls that lost what the copied-in body shows.
-    pub refused: BTreeSet<(Key, Key)>,
+    refused: BTreeSet<(Key, Key)>,
     /// The functions the run's plan decompiles.
-    pub planned: BTreeSet<Key>,
+    planned: BTreeSet<Key>,
     /// The planned functions it has decompiled so far.
-    pub seen: BTreeSet<Key>,
+    seen: BTreeSet<Key>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Pending {
+    targets: smallvec::SmallVec<[Key; 1]>,
+    unseen: usize,
+    filed: usize,
+    refused_and_filed: usize,
+}
+
+impl Pending {
+    fn refresh(&self, caller: Key, ready: &mut BTreeSet<Key>) {
+        if self.refused_and_filed > 0 || (self.filed > 0 && self.unseen == 0) {
+            ready.insert(caller);
+        } else {
+            ready.remove(&caller);
+        }
+    }
 }
 
 /// Start the ledger of a callee-first run that decompiles `planned`, in its
@@ -920,13 +942,10 @@ pub fn record(arch: &mut Architecture, entry: &Address, data: &Funcdata) {
     let bound_lost = bound.iter().any(|k| loses(arch, data, *k));
     let lost: Vec<Key> = taken.into_iter().filter(|k| loses(arch, data, *k)).collect();
     for k in &lost {
-        arch.kuna_gottailcall.refused.insert((own, *k));
-        arch.kuna_gottailcall.waiting.entry(*k).or_default().insert(own);
+        arch.kuna_gottailcall.wait_for(own, *k, true);
     }
-    match callable_by_recovery(arch, entry, data).filter(|_| lost.is_empty() && !bound_lost) {
-        Some(stated) => arch.kuna_gottailcall.callable.insert(own, stated),
-        None => arch.kuna_gottailcall.callable.remove(&own),
-    };
+    let stated = callable_by_recovery(arch, entry, data).filter(|_| lost.is_empty() && !bound_lost);
+    arch.kuna_gottailcall.set_callable(own, stated);
     let followed: Vec<Key> = {
         let mut f = arch.kuna_gottailcall.followed.borrow_mut();
         let mine: Vec<Key> = f.iter().filter(|(c, k)| *c == own && *k != own).map(|(_, k)| *k).collect();
@@ -937,7 +956,7 @@ pub fn record(arch: &mut Architecture, entry: &Address, data: &Funcdata) {
     // with nothing stated; it waits like a caller that copied a callee in.
     for k in followed.into_iter().chain(bound) {
         if k != own && !arch.kuna_gottailcall.callable.contains_key(&k) {
-            arch.kuna_gottailcall.waiting.entry(k).or_default().insert(own);
+            arch.kuna_gottailcall.wait_for(own, k, false);
         }
     }
 }
@@ -1040,34 +1059,88 @@ pub fn trace() -> bool {
 }
 
 impl Ledger {
+    /// Each edge is counted once. A previously followed edge may acquire
+    /// a refusal before the next poll, and refusals survive a redo.
+    fn wait_for(&mut self, caller: Key, callee: Key, refused: bool) {
+        let refusal = refused && self.refused.insert((caller, callee));
+        let added = self.waiting.entry(callee).or_default().insert(caller);
+        if !added && !refusal {
+            return;
+        }
+        let row = self.pending.entry(caller).or_default();
+        let filed = self.callable.contains_key(&callee);
+        if added {
+            row.targets.push(callee);
+            row.unseen += usize::from(self.planned.contains(&callee) && !self.seen.contains(&callee));
+            row.filed += usize::from(filed);
+        }
+        if filed && self.refused.contains(&(caller, callee)) {
+            row.refused_and_filed += 1;
+        }
+        row.refresh(caller, &mut self.ready);
+    }
+
+    /// Completing a planned function can release callers even when the
+    /// function itself filed no prototype.
+    pub fn mark_seen(&mut self, callee: Key) {
+        if !self.seen.insert(callee) || self.waiting.is_empty() || !self.planned.contains(&callee) {
+            return;
+        }
+        for &caller in self.waiting.get(&callee).into_iter().flatten() {
+            let row = self.pending.get_mut(&caller).expect("waiting caller");
+            row.unseen -= 1;
+            row.refresh(caller, &mut self.ready);
+        }
+    }
+
+    /// What a call to this function currently rests on, if it is filed.
+    pub fn callable(&self, callee: Key) -> Option<Callee> {
+        self.callable.get(&callee).copied()
+    }
+
+    /// Restoring a discarded statement must also restore its effect on
+    /// pending callers. Only presence, not the signature, matters here.
+    pub fn set_callable(&mut self, callee: Key, stated: Option<Callee>) {
+        let was = match stated {
+            Some(c) => self.callable.insert(callee, c),
+            None => self.callable.remove(&callee),
+        };
+        if was.is_some() == stated.is_some() {
+            return;
+        }
+        for &caller in self.waiting.get(&callee).into_iter().flatten() {
+            let row = self.pending.get_mut(&caller).expect("waiting caller");
+            let refused = usize::from(self.refused.contains(&(caller, callee)));
+            if stated.is_some() {
+                row.filed += 1;
+                row.refused_and_filed += refused;
+            } else {
+                row.filed -= 1;
+                row.refused_and_filed -= refused;
+            }
+            row.refresh(caller, &mut self.ready);
+        }
+    }
+
     /// [`due`] over the ledger, taking each caller it names off every waiting
     /// list. Waiting for the last planned callee redoes a caller that copied
     /// in many callees (a `switch` of PIC tail calls) once, not once per
     /// callee.
     pub fn take_due(&mut self) -> BTreeSet<Key> {
-        if !self.recording || self.waiting.is_empty() {
+        if !self.recording || self.ready.is_empty() {
             return BTreeSet::new();
         }
-        let mut awaits: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
-        for (k, callers) in &self.waiting {
-            for c in callers {
-                awaits.entry(*c).or_default().push(*k);
+        let out = std::mem::take(&mut self.ready);
+        for caller in &out {
+            let row = self.pending.remove(caller).expect("ready caller");
+            for callee in row.targets {
+                let callers = self.waiting.get_mut(&callee).expect("pending target");
+                callers.remove(caller);
+                if callers.is_empty() {
+                    self.waiting.remove(&callee);
+                }
             }
         }
-        let filed = |k: &Key| self.callable.contains_key(k);
-        let settled = |k: &Key| self.seen.contains(k) || !self.planned.contains(k);
-        let out: BTreeSet<Key> = awaits
-            .into_iter()
-            .filter(|(c, ks)| {
-                ks.iter().any(|k| filed(k) && self.refused.contains(&(*c, *k)))
-                    || (ks.iter().any(filed) && ks.iter().all(settled))
-            })
-            .map(|(c, _)| c)
-            .collect();
-        for callers in self.waiting.values_mut() {
-            callers.retain(|c| !out.contains(c));
-        }
-        self.waiting.retain(|_, callers| !callers.is_empty());
         out
     }
 }

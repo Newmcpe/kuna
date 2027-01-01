@@ -352,13 +352,22 @@ pub(super) fn recovered_classes(ctx: &AnalysisCtx) -> Vec<ClassVtables> {
 /// reads.
 fn class_vtables(typeinfos: &[TypeInfo], subs: &[SubVtable]) -> Vec<ClassVtables> {
     let by_addr: HashMap<u64, &TypeInfo> = typeinfos.iter().map(|t| (t.addr, t)).collect();
-    let index: HashMap<u64, usize> =
-        typeinfos.iter().enumerate().map(|(i, t)| (t.addr, i)).collect();
+    // Attach each sub-vtable to its owner in the existing class index.
+    // Iterate the typeinfos below, never the map, to keep class indices stable.
+    let mut index: HashMap<u64, (usize, Vec<&SubVtable>)> =
+        typeinfos.iter().enumerate().map(|(i, t)| (t.addr, (i, Vec::new()))).collect();
+    for sub in subs {
+        if let Some((_, own)) = index.get_mut(&sub.typeinfo) {
+            own.push(sub);
+        }
+    }
+    for (_, own) in index.values_mut() {
+        own.sort_by_key(|s| (s.offset_to_top != 0, s.header));
+    }
     typeinfos
         .iter()
         .map(|ti| {
-            let mut own: Vec<&SubVtable> = subs.iter().filter(|s| s.typeinfo == ti.addr).collect();
-            own.sort_by_key(|s| (s.offset_to_top != 0, s.header));
+            let own = &index[&ti.addr].1;
             let primary_slots = own
                 .first()
                 .filter(|s| s.offset_to_top == 0)
@@ -368,7 +377,7 @@ fn class_vtables(typeinfos: &[TypeInfo], subs: &[SubVtable]) -> Vec<ClassVtables
                 name: ti.class.clone(),
                 ancestors: ancestors_of(ti.addr, &by_addr)
                     .iter()
-                    .filter_map(|a| index.get(a).copied())
+                    .filter_map(|a| index.get(a).map(|&(i, _)| i))
                     .collect(),
                 single: ti.flavor != Flavor::VmiClass && own.len() == 1 && own[0].offset_to_top == 0,
                 primary_slots,
@@ -564,6 +573,33 @@ fn read_bases(
     }
 }
 
+/// Both discovery paths yield ascending addresses. Merge the objects' byte
+/// extents once, including any nesting, without assuming that pointer hits
+/// in different image sections arrive in address order.
+fn typeinfo_contains(typeinfos: &[TypeInfo]) -> impl Fn(u64) -> bool + '_ {
+    let indexed = typeinfos.len() > 8 && typeinfos.is_sorted_by_key(|t| t.addr);
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    if indexed {
+        for t in typeinfos {
+            let Some(end) = t.addr.checked_add(t.size) else { continue };
+            if let Some(last) = spans.last_mut().filter(|span| t.addr <= span.1) {
+                last.1 = last.1.max(end);
+            } else {
+                spans.push((t.addr, end));
+            }
+        }
+    }
+    move |addr| {
+        if !indexed {
+            return typeinfos.iter().any(|t| {
+                addr >= t.addr && t.addr.checked_add(t.size).is_some_and(|end| addr < end)
+            });
+        }
+        let i = spans.partition_point(|&(_, end)| end <= addr);
+        spans.get(i).is_some_and(|&(start, _)| start <= addr)
+    }
+}
+
 /// Recover every sub-vtable in the image: scan each loaded section once for a
 /// pointer-width slot holding a discovered typeinfo address (a sub-vtable's second
 /// header word), then validate and walk each candidate.
@@ -581,6 +617,7 @@ fn recover_subvtables(
     let ptr = rk.ptr_size() as u64;
     let by_addr: HashMap<u64, &TypeInfo> = typeinfos.iter().map(|t| (t.addr, t)).collect();
     let mut out = Vec::new();
+    let inside_typeinfo = typeinfo_contains(typeinfos);
 
     for slot in img.scan_ptr_slots(rk, &by_addr.keys().copied().collect()) {
         let (ti_slot, ti_addr) = slot;
@@ -590,7 +627,7 @@ fn recover_subvtables(
         };
         // Reject a pointer that lies INSIDE a typeinfo object: a base-class pointer
         // in an si/vmi typeinfo also holds a typeinfo address, but is not a vtable.
-        if typeinfos.iter().any(|t| header >= t.addr && header < t.addr + t.size) {
+        if inside_typeinfo(header) {
             continue;
         }
         // Offset-to-top is a constant the loader never writes: a header word a
@@ -974,6 +1011,44 @@ mod tests {
         let text = TextRanges::for_test(vec![(0x1000, 0x2000)]);
         let subs = recover_subvtables(&img, &rk, &text, &HashSet::new(), &tis);
         (tis, subs, rk)
+    }
+
+    #[test]
+    fn indexed_typeinfo_ranges_and_owners_match_linear_scans() {
+        let (templates, tables, _) = decode_synth();
+        let mut infos = Vec::new();
+        let mut subs = Vec::new();
+        for i in 0..32u64 {
+            let addr = 16 * i + 1;
+            let size = [64, 8, 24, 0, 7][i as usize % 5];
+            infos.push(TypeInfo { addr, size, ..templates[0].clone() });
+            for j in 0..i % 4 {
+                let header = 128 * i + 24 * j;
+                subs.push(SubVtable {
+                    typeinfo: addr, header, first_slot: header + 16,
+                    offset_to_top: if j == 1 { 0 } else { -8 },
+                    slots: vec![Some(header), None],
+                });
+            }
+        }
+        subs.reverse();
+        subs.push(SubVtable { typeinfo: u64::MAX, ..tables[0].clone() });
+        for types in [&infos[..], &infos[..4]] {
+            let contains = typeinfo_contains(types);
+            for addr in (0..600).rev() {
+                assert_eq!(contains(addr), types.iter().any(|t| t.addr <= addr && addr < t.addr + t.size));
+            }
+            let classes = class_vtables(types, &subs);
+            assert_eq!(classes.len(), types.len());
+            for (ti, class) in types.iter().zip(classes) {
+                let mut own: Vec<_> = subs.iter().filter(|s| s.typeinfo == ti.addr).collect();
+                own.sort_by_key(|s| (s.offset_to_top != 0, s.header));
+                let primary = own.first().filter(|s| s.offset_to_top == 0);
+                assert_eq!(class.primary_slots, primary.map(|s| s.slots.clone()).unwrap_or_default());
+                assert_eq!(class.vptrs, own.iter().map(|s| s.first_slot).collect::<Vec<_>>());
+                assert_eq!(class.single, primary.is_some() && own.len() == 1);
+            }
+        }
     }
 
     #[test]

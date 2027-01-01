@@ -1116,7 +1116,7 @@ mod kept_statement {
             arch.kuna_voidret.handed.insert(k, [other].into_iter().collect());
             arch.kuna_voidret.held.insert((k, other), HELD);
             crate::kuna_elemptr::restore(arch, k, Some(Rc::new(crate::kuna_elemptr::Stated { params: vec![(eax.clone(), 8)], ret: true })));
-            arch.kuna_gottailcall.callable.insert(k, Callee { stated: true, returns: true });
+            arch.kuna_gottailcall.set_callable(k, Some(Callee { stated: true, returns: true }));
             arch.kuna_structflow.summaries.insert(k, crate::kuna_structflow::Summary::default());
             arch.kuna_callbacktype.by_caller.insert(k, crate::kuna_callbacktype::CallerFacts::default());
             arch.kuna_custom_reg_reads.insert(k.1, 1);
@@ -1132,7 +1132,7 @@ mod kept_statement {
             arch.kuna_voidret.handed.remove(&k);
             arch.kuna_voidret.held.remove(&(k, other));
             crate::kuna_elemptr::restore(arch, k, None);
-            arch.kuna_gottailcall.callable.insert(k, Callee { stated: false, returns: false });
+            arch.kuna_gottailcall.set_callable(k, Some(Callee { stated: false, returns: false }));
             arch.kuna_structflow.summaries.remove(&k);
             arch.kuna_callbacktype.by_caller.remove(&k);
             arch.kuna_custom_reg_reads.remove(&k.1);
@@ -1360,7 +1360,7 @@ mod kept_statement {
         assert!(same(&crate::kuna_narrowret::statement(&arch, k), &before.narrow));
         assert_eq!(arch.kuna_voidret.params.get(&k), Some(&vec![Some(false), Some(true)]));
         assert!(arch.kuna_voidret.float_bits.contains(&k) && arch.kuna_voidret.own_float.contains(&k));
-        assert_eq!(arch.kuna_gottailcall.callable.get(&k), Some(&Callee { stated: true, returns: true }));
+        assert_eq!(arch.kuna_gottailcall.callable(k), Some(Callee { stated: true, returns: true }));
         assert_eq!(arch.kuna_voidret.params.get(&other), Some(&vec![Some(true)]), "a later decompile's row was undone");
     }
 }
