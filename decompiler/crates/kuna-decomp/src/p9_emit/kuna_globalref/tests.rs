@@ -98,6 +98,32 @@ fn only_overlapping_storage_is_a_direct_access() {
 }
 
 #[test]
+fn direct_overlap_windows_match_full_scans_in_original_order() {
+    let b = core(1, type_metatype::TYPE_UINT, "uint1");
+    for (n, shuffled) in [(7, false), (96, false), (96, true)] {
+        let mut plan = Plan::default();
+        for i in 0..n {
+            let size = if i == 2 { 103 } else { 1 + (13 * i) % 12 };
+            plan.direct.push(direct((i / 2) * 7, size, Rc::clone(&b)));
+        }
+        plan.direct.push(direct(u64::MAX - 4, 7, Rc::clone(&b)));
+        plan.direct.push(direct(u64::MAX, 1, Rc::clone(&b)));
+        if shuffled {
+            plan.direct.swap(2, 45);
+        }
+        for off in (0..350).chain([u64::MAX - 6, u64::MAX - 1, u64::MAX]) {
+            for size in [1, 4, 30, u64::MAX] {
+                let expected = plan.direct.iter().filter(|d| overlaps(d, off, size));
+                assert!(plan.overlapping(off, size).map(std::ptr::from_ref).eq(expected.map(std::ptr::from_ref)));
+            }
+        }
+        if n >= 32 {
+            assert_eq!(plan.direct_ends.get().unwrap().is_empty(), shuffled);
+        }
+    }
+}
+
+#[test]
 fn a_void_only_address_adopts_the_one_type_it_is_read_at() {
     let long = core(8, type_metatype::TYPE_INT, "int8");
     let mut plan = Plan::default();

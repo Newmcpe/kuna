@@ -50,6 +50,7 @@ use std::borrow::Cow;
 
 use crate::cover::Cover;
 use crate::context::{HighVariableId, OpId, VarnodeId};
+use crate::kuna_fasthash::{FxHashMap, FxHashSet};
 use crate::variable::{HighContext, HighIntersectTest};
 
 use kuna_num::opcodes::OpCode;
@@ -397,6 +398,8 @@ pub trait MergeContext: HighContext {
     /// `a->copyShadow(b)` — `b` is a COPY-chain shadow of `a` (same value).
     /// STUB(W7-varnode): `Varnode::copyShadow` (varnode.cc) is not yet ported.
     fn vn_copy_shadow(&self, a: VarnodeId, b: VarnodeId) -> bool;
+    /// Whether COPY-only roots characterize shadows of written COPYs.
+    fn exact_copy_shadow_roots(&self) -> bool { false }
     /// `a->partialCopyShadow(b,off)` — partial copy-shadow at byte offset `off`.
     /// STUB(W7-varnode): `Varnode::partialCopyShadow` is not yet ported.
     fn vn_partial_copy_shadow(&self, a: VarnodeId, b: VarnodeId, off: int4) -> bool;
@@ -1586,6 +1589,52 @@ impl Merge {
         res
     }
 
+    /// Certify a wide join of distinct, ordinary singleton highs in one pass.
+    /// Disjoint covered block ranges imply no Cover intersection. Any shared
+    /// block or special high falls back to the ordered pair tests.
+    fn disjoint_phi_preflight(
+        &mut self,
+        ctx: &mut dyn MergeContext,
+        op: OpId,
+        out: VarnodeId,
+        inputs: int4,
+    ) -> bool {
+        let mut highs = FxHashSet::default();
+        let mut ranges = Vec::new();
+        for slot in -1..inputs {
+            let vn = if slot < 0 { out } else { ctx.op_in(op, slot).unwrap() };
+            let high = ctx.vn_high(vn).unwrap();
+            if !highs.insert(high)
+                || ctx.high_num_instances(high) != 1
+                || !ctx.vn_is_written(vn)
+                || ctx.vn_is_spacebase(vn)
+                // Let the ordered pass apply the field-pointer type restriction.
+                || (slot >= 0 && ctx.vn_loads_number_pointer(vn))
+                || ctx.vn_is_addr_force(vn)
+                || ctx.high_is_addr_tied(high)
+                || ctx.high_is_input(high)
+                || ctx.high_is_persist(high)
+                || ctx.high_is_extra_out(high)
+                || ctx.high_is_proto_partial(high)
+                || ctx.high_is_type_lock(high)
+                || ctx.high_piece(high).is_some()
+                || ctx.high_group_info(high).is_some()
+                || ctx.bank_symbol(high).is_some()
+                || !ctx.high_has_cover(high)
+            {
+                return false;
+            }
+            MergeIntersect::update_high(ctx, &mut self.test_cache, high);
+            let first = ranges.len();
+            ranges.extend(ctx.high_get_cover(high).block_runs());
+            if ranges.len() == first {
+                return false;
+            }
+        }
+        ranges.sort_unstable();
+        ranges.windows(2).all(|pair| pair[0].1 < pair[1].0)
+    }
+
     /// Test if inflating `a`'s Cover to include `high`'s would intersect (C++
     /// `Merge::inflateTest`, `merge.cc:1616-1647`).  Returns `true` on intersection.
     pub fn inflate_test(&mut self, ctx: &mut dyn MergeContext, a: VarnodeId, high: HighVariableId) -> bool {
@@ -1953,9 +2002,13 @@ impl Merge {
             self.trim_op_input(ctx, op, 0)?;
         }
 
+        // A wide, simple PHI can establish both preconditions at once.
+        let disjoint = opcode == OpCode::CPUI_MULTIEQUAL
+            && max >= 64
+            && self.disjoint_phi_preflight(ctx, op, out_vn, max);
         // First deal with non-cover related merge restrictions.
         let mut earlier: Vec<HighVariableId> = Vec::new();
-        for i in 0..max {
+        for i in 0..if disjoint { 0 } else { max } {
             let in_vn = ctx.op_in(op, i).expect("mergeOp: null input");
             let high_in = ctx.vn_high(in_vn).expect("mergeOp: in no high");
             // (kuna) The entry stack pointer has no variable to assign. A join
@@ -1982,7 +2035,7 @@ impl Merge {
         let walked = crate::p6_variables::kuna_tiedphitrim::tied_slots(ctx, op).map(|(_, storage)| (Vec::new(), storage));
 
         // Test if a merge violates cover restrictions.
-        let mut failed = self.merge_test_pass(ctx, op, high_out, max);
+        let mut failed = if disjoint { Ok(()) } else { self.merge_test_pass(ctx, op, high_out, max) };
 
         if failed.is_err() {
             // Cover restrictions: trim one branch at a time and retest.
@@ -2426,6 +2479,50 @@ impl Merge {
         }
     }
 
+    /// Memoize the terminal Varnode of each COPY-only chain. A cycle cannot
+    /// certify a root, so leave the original shadow test in charge in that case.
+    fn shadow_root(
+        ctx: &dyn MergeContext,
+        start: VarnodeId,
+        memo: &mut FxHashMap<VarnodeId, Option<VarnodeId>>,
+        path: &mut Vec<VarnodeId>,
+    ) -> Option<VarnodeId> {
+        let mut vn = start;
+        let root = loop {
+            if let Some(root) = memo.get(&vn) {
+                break (*root)?;
+            }
+            memo.insert(vn, None);
+            path.push(vn);
+            let Some(pred) = ctx.vn_def(vn).filter(|&op| ctx.vn_is_written(vn) && ctx.op_code(op) == OpCode::CPUI_COPY)
+                .and_then(|op| ctx.op_in(op, 0))
+            else {
+                break vn;
+            };
+            vn = pred;
+        };
+        for member in path.drain(..) {
+            memo.insert(member, Some(root));
+        }
+        Some(root)
+    }
+
+    fn shadow_buckets(
+        ctx: &dyn MergeContext,
+        list: &[Option<VarnodeId>],
+    ) -> Option<(Vec<VarnodeId>, FxHashMap<VarnodeId, Vec<usize>>)> {
+        let mut memo = FxHashMap::default();
+        let mut path = Vec::new();
+        let mut roots = Vec::with_capacity(list.len());
+        let mut buckets: FxHashMap<VarnodeId, Vec<usize>> = FxHashMap::default();
+        for (i, vn) in list.iter().enumerate() {
+            let root = Self::shadow_root(ctx, (*vn)?, &mut memo, &mut path)?;
+            roots.push(root);
+            buckets.entry(root).or_default().push(i);
+        }
+        Some((roots, buckets))
+    }
+
     /// Hide shadow Varnodes by consolidating COPY chains (C++ `Merge::hideShadows`,
     /// `merge.cc:1070-1100`).  Returns `true` if data-flow changed.
     pub fn hide_shadows(&mut self, ctx: &mut dyn MergeContext, high: HighVariableId) -> KunaResult<bool> {
@@ -2435,6 +2532,15 @@ impl Merge {
         if singlelist.len() <= 1 {
             return Ok(false);
         }
+        // All candidates are written COPYs. On acyclic chains, copyShadow
+        // succeeds exactly when their roots agree. A redirection within the
+        // same bucket preserves the root. Keep the original index order inside
+        // each bucket, including the early break when the first COPY changes.
+        let buckets = if singlelist.len() >= 32 && ctx.exact_copy_shadow_roots() {
+            Self::shadow_buckets(ctx, &singlelist)
+        } else {
+            None
+        };
         let mut res = false;
         let mut refreshed = false;
         let mut changed = None;
@@ -2445,14 +2551,14 @@ impl Merge {
             };
             // Index-based: the inner body mutates `singlelist[j] = None`, mirroring
             // the C++ `singlelist[j] = (Varnode *)0` (merge.cc:1094).
-            #[allow(clippy::needless_range_loop)]
-            for j in (i + 1)..singlelist.len() {
+            let end = singlelist.len();
+            let mut visit = |j: usize, test_shadow: bool| -> KunaResult<bool> {
                 let vn2 = match singlelist[j] {
-                    None => continue,
+                    None => return Ok(false),
                     Some(v) => v,
                 };
-                if !ctx.vn_copy_shadow(vn1, vn2) {
-                    continue;
+                if test_shadow && !ctx.vn_copy_shadow(vn1, vn2) {
+                    return Ok(false);
                 }
                 // Each redirected COPY drops out of the list. Its old input
                 // was outside this high, so only the new input gained a read.
@@ -2466,7 +2572,7 @@ impl Merge {
                     ctx.op_set_input(def1, vn2, 0)?;
                     changed = Some(vn2);
                     res = true;
-                    break;
+                    return Ok(true);
                 }
                 let vn1cover = ctx.vn_cover_ref(vn1);
                 if single_contain_varnode_def(&vn1cover, ctx, vn2) == 1 {
@@ -2475,6 +2581,22 @@ impl Merge {
                     changed = Some(vn1);
                     singlelist[j] = None;
                     res = true;
+                }
+                Ok(false)
+            };
+            if let Some((roots, by_root)) = &buckets {
+                let bucket = &by_root[&roots[i]];
+                let start = bucket.partition_point(|&j| j <= i);
+                for &j in &bucket[start..] {
+                    if visit(j, false)? {
+                        break;
+                    }
+                }
+            } else {
+                for j in i + 1..end {
+                    if visit(j, true)? {
+                        break;
+                    }
                 }
             }
         }
@@ -2954,6 +3076,7 @@ mod tests {
         op_order: BTreeMap<u64, uintm>,
         op_in0: BTreeMap<u64, VarnodeId>,
         op_in1: BTreeMap<u64, VarnodeId>,
+        wide_inputs: BTreeMap<u64, Vec<VarnodeId>>,
         op_code: BTreeMap<u64, OpCode>,
         vn_stack: BTreeMap<u64, Vec<(u64, int4)>>,
         vn_persist: std::collections::BTreeSet<u64>,
@@ -2968,6 +3091,7 @@ mod tests {
         input_type_reads: std::cell::Cell<usize>,
         input_probes: std::cell::Cell<usize>,
         illegal_input: Option<VarnodeId>,
+        number_pointer: Option<VarnodeId>,
         cover_updates: usize,
         dirty_member: Option<HighVariableId>,
     }
@@ -2985,6 +3109,7 @@ mod tests {
                 op_order: BTreeMap::new(),
                 op_in0: BTreeMap::new(),
                 op_in1: BTreeMap::new(),
+                wide_inputs: BTreeMap::new(),
                 op_code: BTreeMap::new(),
                 vn_stack: BTreeMap::new(),
                 vn_persist: std::collections::BTreeSet::new(),
@@ -2999,6 +3124,7 @@ mod tests {
                 input_type_reads: std::cell::Cell::new(0),
                 input_probes: std::cell::Cell::new(0),
                 illegal_input: None,
+                number_pointer: None,
                 cover_updates: 0,
                 dirty_member: None,
             }
@@ -3225,6 +3351,9 @@ mod tests {
         fn vn_is_implied(&self, _vn: VarnodeId) -> bool {
             false
         }
+        fn vn_loads_number_pointer(&self, vn: VarnodeId) -> bool {
+            self.number_pointer == Some(vn)
+        }
         fn vn_is_spacebase(&self, _vn: VarnodeId) -> bool {
             false
         }
@@ -3302,6 +3431,9 @@ mod tests {
             self.live_copy.filter(|(id, _)| *id == op).map(|(_, vn)| vn)
         }
         fn op_in(&self, op: OpId, slot: int4) -> Option<VarnodeId> {
+            if let Some(inputs) = self.wide_inputs.get(&okey(op)) {
+                return inputs.get(slot as usize).copied();
+            }
             match slot {
                 0 => self.op_in0.get(&okey(op)).copied(),
                 1 => self.op_in1.get(&okey(op)).copied(),
@@ -3443,6 +3575,62 @@ mod tests {
             s.tied_addr = Address::new_invalid();
         }
         m.highs.insert(n, s);
+    }
+
+    #[test]
+    fn wide_phi_disjoint_preflight_matches_pair_tests_and_rejects_special_highs() {
+        let mut m = Mock::new();
+        let phi = oid(300);
+        m.wide_inputs.insert(okey(phi), (2..=130).rev().map(vid).collect());
+        for i in 1..=130 {
+            let mut state = HighState::default();
+            state.has_cover = true;
+            state.cover_dirty = true;
+            state.instances = vec![vid(i)];
+            state.cover = cover_block(i as int4, 10, 20);
+            m.vn_high.insert(vkey(vid(i)), hid(i as u32));
+            m.vn_def.insert(vkey(vid(i)), oid(i));
+            add_high(&mut m, i as u32, state);
+        }
+        let mut merge = Merge::new(HighIntersectTest::new(PcodeOpSet::new(
+            Box::new(Vec::new), Box::new(|_, _| true),
+        )));
+        assert!(merge.disjoint_phi_preflight(&mut m, phi, vid(1), 129));
+        assert!(merge.merge_test_pass(&mut m, phi, hid(1), 129).is_ok());
+        assert!(m.highs.values().all(|h| !h.cover_dirty));
+        m.number_pointer = Some(vid(130));
+        assert!(!merge.disjoint_phi_preflight(&mut m, phi, vid(1), 129));
+        m.number_pointer = None;
+        m.hs_mut(hid(130)).type_lock = true;
+        assert!(!merge.disjoint_phi_preflight(&mut m, phi, vid(1), 129));
+        m.hs_mut(hid(130)).type_lock = false;
+        m.hs_mut(hid(130)).cover = cover_block(2, 10, 20);
+        assert!(!merge.disjoint_phi_preflight(&mut m, phi, vid(1), 129));
+        m.hs_mut(hid(130)).cover = cover_block(130, 10, 20);
+        m.hs_mut(hid(130)).addr_tied = true;
+        assert!(!merge.disjoint_phi_preflight(&mut m, phi, vid(1), 129));
+        m.hs_mut(hid(130)).addr_tied = false;
+        m.wide_inputs.get_mut(&okey(phi)).unwrap()[0] = vid(2);
+        assert!(!merge.disjoint_phi_preflight(&mut m, phi, vid(1), 129));
+    }
+
+    #[test]
+    fn shadow_buckets_preserve_copy_roots_and_candidate_order() {
+        let mut m = Mock::new();
+        let mut candidates = Vec::new();
+        for i in 3..=130 {
+            m.vn_def.insert(vkey(vid(i)), oid(i));
+            m.op_in0.insert(okey(oid(i)), vid(i - 2));
+            candidates.push(Some(vid(i)));
+        }
+        let (roots, buckets) = Merge::shadow_buckets(&m, &candidates).unwrap();
+        for (i, root) in roots.iter().enumerate() {
+            assert_eq!(*root, vid(1 + i as u64 % 2));
+        }
+        assert_eq!(buckets[&vid(1)], (0..128).step_by(2).collect::<Vec<_>>());
+        assert_eq!(buckets[&vid(2)], (1..128).step_by(2).collect::<Vec<_>>());
+        m.op_in0.insert(okey(oid(3)), vid(129));
+        assert!(Merge::shadow_buckets(&m, &candidates).is_none());
     }
 
     // --- BlockVarnode::findFront (merge.cc:43-61) --------------------------

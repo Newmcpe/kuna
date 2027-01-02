@@ -79,12 +79,19 @@ pub struct Site {
     pub args: Vec<Option<Arg>>,
 }
 
+#[derive(Debug)]
+struct Report {
+    order: usize,
+    calls: Vec<(uintb, Site)>,
+}
+
 /// The whole-binary run's record.
 #[derive(Debug, Default)]
 pub struct Ledger {
     pub recording: bool,
-    /// Callee entry -> the direct calls recorded to it.
-    pub sites: BTreeMap<uintb, Vec<Site>>,
+    /// Only the latest decompile of each caller contributes direct calls.
+    reports: BTreeMap<uintb, Report>,
+    next_order: usize,
     /// Function entry -> its first decompile's register parameters that are
     /// whole integer registers: storage, and whether it is an integer.
     pub own: BTreeMap<uintb, Vec<(Address, int4, bool)>>,
@@ -93,11 +100,34 @@ pub struct Ledger {
     pub expected: BTreeMap<uintb, Vec<uintb>>,
     /// Function entry -> the parameters its callers' values narrow.
     pub stated: BTreeMap<uintb, Rc<Vec<NarrowParam>>>,
-    /// The functions whose calls are recorded, so a redo replaces its own.
-    pub recorded: BTreeSet<uintb>,
     /// Candidate entries some decompiled body holds as a value rather than
     /// calls: their callers cannot all be listed.
     pub taken: BTreeSet<uintb>,
+}
+
+impl Ledger {
+    fn replace_calls(&mut self, caller: uintb, calls: Vec<(uintb, Site)>) {
+        if calls.is_empty() {
+            self.reports.remove(&caller);
+            return;
+        }
+        self.reports.insert(caller, Report { order: self.next_order, calls });
+        self.next_order += 1;
+    }
+
+    /// Group once at decision time. A redo used to remove this caller's
+    /// previous sites from every callee, then append its new calls in order.
+    fn sites_by_callee(&self) -> BTreeMap<uintb, Vec<&Site>> {
+        let mut reports: Vec<_> = self.reports.values().collect();
+        reports.sort_unstable_by_key(|r| r.order);
+        let mut sites = BTreeMap::<uintb, Vec<&Site>>::new();
+        for report in reports {
+            for (callee, site) in &report.calls {
+                sites.entry(*callee).or_default().push(site);
+            }
+        }
+        sites
+    }
 }
 
 /// The register-wide integer parameters of a function's first decompile, or
@@ -257,14 +287,7 @@ pub fn record(arch: &mut Architecture, entry: &Address, fd: &Funcdata) {
     let taken = taken_entries(&arch.kuna_callerargs.expected, fd);
     let ledger = &mut arch.kuna_callerargs;
     ledger.taken.extend(taken);
-    if !ledger.recorded.insert(me) {
-        for sites in ledger.sites.values_mut() {
-            sites.retain(|s| s.caller != me);
-        }
-    }
-    for (callee, site) in calls {
-        ledger.sites.entry(callee).or_default().push(site);
-    }
+    ledger.replace_calls(me, calls);
     if let Some(own) = own {
         ledger.own.insert(me, own);
     }
@@ -332,9 +355,10 @@ fn agree(args: &[&Arg]) -> Option<(int4, Ext)> {
 /// the entries whose statement is new.
 pub fn decide(arch: &mut Architecture) -> Vec<uintb> {
     let ledger = &arch.kuna_callerargs;
+    let by_callee = ledger.sites_by_callee();
     let mut decided: Vec<(uintb, Vec<NarrowParam>)> = Vec::new();
     for (&entry, expected) in &ledger.expected {
-        let (Some(own), Some(sites)) = (ledger.own.get(&entry), ledger.sites.get(&entry)) else { continue };
+        let (Some(own), Some(sites)) = (ledger.own.get(&entry), by_callee.get(&entry)) else { continue };
         let at: BTreeSet<uintb> = sites.iter().map(|s| s.at).collect();
         let listed: BTreeSet<uintb> = expected.iter().copied().collect();
         if expected.is_empty()

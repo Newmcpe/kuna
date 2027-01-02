@@ -33,11 +33,8 @@
 //! repair is real; only the cross-call extra-pop *propagation into call specs*
 //! is gated behind the proto-recovery boundary (tracked as a loss).
 //!
-//! The `lower_bound(vnlist, othervn, comparePointers)` index search is replaced
-//! by a linear `position()` over the loc-ordered `vnlist`: in the C++ it is a
-//! binary search used only to find the index of a member Varnode (every
-//! `othervn` here is guaranteed to be in `vnlist` — it carries the spacebase
-//! address), so the index recovered is identical regardless of the ordering key.
+//! The location-ordered `vnlist` determines variable numbers. A reverse map
+//! replaces C++'s pointer search on functions with many spacebase references.
 
 use std::rc::Rc;
 
@@ -49,6 +46,7 @@ use kuna_num::opcodes::OpCode;
 
 use crate::funcdata::Funcdata;
 use crate::context::{OpId, VarnodeId};
+use crate::kuna_fasthash::FxHashMap;
 
 #[cfg(test)]
 mod tests;
@@ -76,6 +74,8 @@ struct StackSolver {
     host_guess: Vec<StackEqn>,
     /// The indexed set of variables — one per spacebase reference (C++ `vnlist`).
     vnlist: Vec<VarnodeId>,
+    /// Built once after collecting the references. Small lists need no map.
+    indices: FxHashMap<VarnodeId, int4>,
     /// Index of the companion input for an INDIRECT-produced variable (C++
     /// `companion`), and (kuna) how far the input is from it.
     companion: Vec<(int4, int4)>,
@@ -100,6 +100,7 @@ impl StackSolver {
             guess: Vec::new(),
             host_guess: Vec::new(),
             vnlist: Vec::new(),
+            indices: FxHashMap::default(),
             companion: Vec::new(),
             soln: Vec::new(),
             missedvariables: 0,
@@ -213,10 +214,13 @@ impl StackSolver {
     }
 
     /// Find the index of `othervn` within `vnlist` (C++
-    /// `lower_bound(vnlist,othervn,comparePointers)`).  Linear member search —
-    /// see the module note.
+    /// `lower_bound(vnlist,othervn,comparePointers)`).
     fn index_of(&self, othervn: VarnodeId) -> Option<int4> {
-        self.vnlist.iter().position(|&v| v == othervn).map(|i| i as int4)
+        if self.indices.is_empty() {
+            self.vnlist.iter().position(|&v| v == othervn).map(|i| i as int4)
+        } else {
+            self.indices.get(&othervn).copied()
+        }
     }
 
     /// The variable `vn` is, or (kuna) the one it is a constant above. Term
@@ -241,9 +245,7 @@ impl StackSolver {
         let spacebase = Address::new(point_space, point.offset);
         let point_size = point.size as int4;
 
-        let refs: Vec<VarnodeId> =
-            data.vbank().iter_loc_size_addr(point_size, &spacebase).collect();
-        for vn in refs {
+        for vn in data.vbank().iter_loc_size_addr(point_size, &spacebase) {
             // C++ breaks at the first free spacebase reference.
             if data.vbank().get(vn).map(|v| v.is_free()).unwrap_or(true) {
                 break;
@@ -261,6 +263,12 @@ impl StackSolver {
             return Err(());
         }
 
+        if self.vnlist.len() >= 32 {
+            self.indices.reserve(self.vnlist.len());
+            for (i, &vn) in self.vnlist.iter().enumerate() {
+                self.indices.entry(vn).or_insert(i as int4);
+            }
+        }
         let mut seeds: Vec<(usize, Option<int4>)> = Vec::new();
         for i in 1..self.vnlist.len() {
             let vn = self.vnlist[i];
@@ -522,29 +530,38 @@ impl StackSolver {
         if !self.dynamic.iter().any(|&d| d) {
             return;
         }
-        loop {
-            let mut changed = false;
-            for i in 1..self.vnlist.len() {
-                if self.dynamic[i] {
-                    continue;
-                }
-                let Some(op) = data.vbank().get(self.vnlist[i]).and_then(|v| v.get_def()).and_then(|o| data.obank().get(o)) else { continue };
-                // The value follows its input forward: merges, copies,
-                // constant adjustments and call effects all carry the amount.
-                let forwarded = match op.code() {
-                    OpCode::CPUI_MULTIEQUAL | OpCode::CPUI_INT_ADD | OpCode::CPUI_INT_SUB | OpCode::CPUI_INT_AND
-                        | OpCode::CPUI_PTRSUB => op.num_input(),
-                    OpCode::CPUI_PTRADD => 2,
-                    OpCode::CPUI_COPY | OpCode::CPUI_CAST | OpCode::CPUI_INDIRECT => 1,
-                    _ => continue,
-                };
-                if (0..forwarded).any(|j| op.get_in(j).and_then(|v| self.index_of(v)).is_some_and(|x| self.dynamic[x as usize])) {
-                    self.dynamic[i] = true;
-                    changed = true;
+        // Build only the forward dependencies. Equations are bidirectional
+        // and would incorrectly mark fixed inputs of a merge as dynamic.
+        let mut users = vec![smallvec::SmallVec::<[usize; 1]>::new(); self.vnlist.len()];
+        let mut work = Vec::new();
+        for (i, &vn) in self.vnlist.iter().enumerate() {
+            if self.dynamic[i] {
+                work.push(i);
+                continue;
+            }
+            if i == 0 {
+                continue;
+            }
+            let Some(op) = data.vbank().get(vn).and_then(|v| v.get_def()).and_then(|o| data.obank().get(o)) else { continue };
+            let forwarded = match op.code() {
+                OpCode::CPUI_MULTIEQUAL | OpCode::CPUI_INT_ADD | OpCode::CPUI_INT_SUB | OpCode::CPUI_INT_AND
+                    | OpCode::CPUI_PTRSUB => op.num_input(),
+                OpCode::CPUI_PTRADD => 2,
+                OpCode::CPUI_COPY | OpCode::CPUI_CAST | OpCode::CPUI_INDIRECT => 1,
+                _ => continue,
+            };
+            for j in 0..forwarded {
+                if let Some(from) = op.get_in(j).and_then(|v| self.index_of(v)) {
+                    users[from as usize].push(i);
                 }
             }
-            if !changed {
-                break;
+        }
+        while let Some(from) = work.pop() {
+            for &i in &users[from] {
+                if !self.dynamic[i] {
+                    self.dynamic[i] = true;
+                    work.push(i);
+                }
             }
         }
         // Only an equation joining a dynamic value to a fixed one is false;

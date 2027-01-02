@@ -349,12 +349,13 @@ pub fn full_pattern_starts(file: &object::File) -> Vec<u64> {
         cand.extend(set.scan(*addr, data));
     }
 
+    let executable = executable_membership(&execs);
     let mut out: Vec<u64> = Vec::new();
     for vma in cand {
         if vma == 0 {
             continue;
         }
-        if !in_executable_section(&execs, vma) {
+        if !executable(vma) {
             continue;
         }
         let guess_inside = inside_body(&bodies, vma) && named.binary_search(&vma).is_err();
@@ -680,12 +681,13 @@ fn collect_entries_with_pe_mode(file: &object::File, bytes: &[u8], pe_arm: bool)
 
     // Keep only plausible code addresses (inside an executable section, or the one
     // address `exempt` names), drop any already named by a funcsym, dedup, sort.
+    let executable = executable_membership(&execs);
     let mut out: Vec<u64> = Vec::new();
     for vma in cand {
         if vma == 0 {
             continue;
         }
-        if !in_executable_section(&execs, vma) && Some(vma) != exempt {
+        if !executable(vma) && Some(vma) != exempt {
             continue;
         }
         if funcsyms.binary_search(&vma).is_ok() {
@@ -843,6 +845,12 @@ pub(crate) fn executable_segments(file: &object::File) -> Vec<(u64, u64, Vec<u8>
 /// True if `vma` lands inside any executable section's `[address, address+size)`.
 pub(crate) fn in_executable_section(execs: &[(u64, u64, Vec<u8>)], vma: u64) -> bool {
     execs.iter().any(|&(lo, hi, _)| vma >= lo && vma < hi)
+}
+
+/// Reuse the membership index for a batch of candidates without disturbing
+/// the section order or the bytes used by the entry oracles.
+pub(crate) fn executable_membership(execs: &[(u64, u64, Vec<u8>)]) -> impl Fn(u64) -> bool + '_ {
+    crate::kuna_imageview::address_membership(execs, |&(lo, hi, _)| (lo, hi))
 }
 
 /// (kuna) The *delta* between "the section header says executable" and "the loader
@@ -2456,9 +2464,10 @@ pub fn collect_landing_pad_entries(file: &object::File, bytes: &[u8]) -> Vec<u64
     }
     let execs = executable_sections(file);
     let funcsyms = existing_function_addrs(file, bytes);
+    let executable = executable_membership(&execs);
     let mut out: Vec<u64> = Vec::new();
     for vma in pads {
-        if vma == 0 || !in_executable_section(&execs, vma) {
+        if vma == 0 || !executable(vma) {
             continue;
         }
         if funcsyms.binary_search(&vma).is_ok() {
@@ -2714,6 +2723,21 @@ fn read_sleb128(bytes: &[u8], off: usize) -> Option<(i64, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_membership_matches_each_section_even_for_overlaps_and_gaps() {
+        let sections: Vec<_> = [
+            (30, 70), (0, 3), (55, 60), (25, 30), (55, 55), (10, 15), (10, 13),
+            (12, 14), (3, 5), (80, 75), (u64::MAX - 2, u64::MAX), (76, 80),
+        ].into_iter().map(|(lo, hi)| (lo, hi, vec![1])).collect();
+        for n in 0..=sections.len() {
+            let sections = &sections[..n];
+            let executable = executable_membership(sections);
+            for vma in (0..100).chain(u64::MAX - 3..=u64::MAX) {
+                assert_eq!(executable(vma), in_executable_section(sections, vma), "{n} at {vma}");
+            }
+        }
+    }
 
     fn fixture(name: &str) -> Vec<u8> {
         let path = format!("{}/tests/fixtures/{}", env!("CARGO_MANIFEST_DIR"), name);

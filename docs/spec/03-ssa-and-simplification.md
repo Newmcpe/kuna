@@ -6399,3 +6399,6 @@ PowerPC SysV calls. A call reached both with and without a reservation likewise
 keeps its outgoing words written relative to the merged stack pointer.
 
 The global STORE guard checks its remaining budget before traversing cached candidates. Global LOAD guards count loads that have an unknown address when building the per-space list. Those loads count against every range, so a range that cannot fit is rejected before filtering. The remaining candidates retain opcode order and an oversized range consumes no budget.
+
+
+Large shared INDIRECT annotations index the first live occurrence of each reader and compact in stable order. A traversal lazily packs the live reader slice, which is invalidated on reader edits; ordinary Varnodes retain their slice iterator. An alternate reader storage representation keeps the original two-reader inline capacity and storage size, with ordinary mapping and Cover fields untouched. Ordered runs of redundant single-predecessor branches defer block-list compaction when the splice preflight proves this preserves reset and operation order.

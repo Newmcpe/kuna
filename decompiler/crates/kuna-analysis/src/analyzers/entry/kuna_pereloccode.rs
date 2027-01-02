@@ -83,8 +83,9 @@ pub(super) fn reloc_code_pointers<Pe: ImageNtHeaders>(
     if code.hulls.is_empty() {
         return;
     }
+    let in_hull = crate::kuna_imageview::address_membership(&code.hulls, |&range| range);
     relocated_words(pe, bytes, ptr, |va| {
-        if code.is_function_start(va) {
+        if in_hull(va) && !code.inside_body(va) {
             out.push(va);
         }
     });
@@ -107,8 +108,9 @@ pub(crate) fn pre_record_code_pointers(bytes: &[u8], execs: &[(u64, u64, Vec<u8>
         let code = CodeRegions::describe(pe, bytes, pe.relative_address_base(), execs);
         let mut out = Vec::new();
         if !code.firsts.is_empty() {
+            let before_first = crate::kuna_imageview::address_membership(&code.firsts, |&range| range);
             relocated_words(pe, bytes, ptr, |va| {
-                if code.firsts.iter().any(|&(lo, first)| va >= lo && va < first) {
+                if before_first(va) {
                     out.push(va);
                 }
             });
@@ -173,6 +175,21 @@ struct CodeRegions {
     firsts: Vec<(u64, u64)>,
 }
 
+/// Exception entries need the identity of the first matching section. Only
+/// binary-search ordered, disjoint sections. Overlaps keep file-order priority.
+fn section_owner(execs: &[(u64, u64, Vec<u8>)]) -> impl Fn(u64) -> Option<usize> + '_ {
+    let ordered = execs.len() > 8
+        && execs.iter().all(|&(lo, hi, _)| lo < hi)
+        && execs.windows(2).all(|pair| pair[0].1 <= pair[1].0);
+    move |at| {
+        if !ordered {
+            return execs.iter().position(|&(lo, hi, _)| lo <= at && at < hi);
+        }
+        let i = execs.partition_point(|&(lo, _, _)| lo <= at).checked_sub(1)?;
+        (at < execs[i].1).then_some(i)
+    }
+}
+
 impl CodeRegions {
     /// Read the exception directory. Both lists come back empty when the
     /// directory is absent, empty, or in the 8-byte ARM form (which carries no
@@ -204,6 +221,7 @@ impl CodeRegions {
             Err(_) => return me,
         };
         let mut hulls: Vec<Option<(u64, u64)>> = vec![None; execs.len()];
+        let owner = section_owner(execs);
         for rec in data.chunks_exact(12) {
             let begin = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as u64;
             let end = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as u64;
@@ -212,7 +230,7 @@ impl CodeRegions {
             }
             let (begin, end) = (image_base.wrapping_add(begin), image_base.wrapping_add(end));
             me.bodies.push((begin, end));
-            if let Some(i) = execs.iter().position(|&(lo, hi, _)| begin >= lo && begin < hi) {
+            if let Some(i) = owner(begin) {
                 let h = hulls[i].get_or_insert((begin, end));
                 h.0 = h.0.min(begin);
                 h.1 = h.1.max(end);
@@ -238,15 +256,10 @@ impl CodeRegions {
         me
     }
 
-    /// Whether a stored code address is a function start: inside a vouched-for
-    /// span, and not strictly interior to a described body. `va == begin` is not
-    /// interior — that is the function's own start.
-    fn is_function_start(&self, va: u64) -> bool {
-        if !self.hulls.iter().any(|&(lo, hi)| va >= lo && va < hi) {
-            return false;
-        }
+    /// Strict interior only. `va == begin` is the function's own start.
+    fn inside_body(&self, va: u64) -> bool {
         let i = self.bodies.partition_point(|&(b, _)| b <= va);
-        !matches!(i.checked_sub(1).map(|j| self.bodies[j]), Some((b, e)) if b < va && va < e)
+        matches!(i.checked_sub(1).map(|j| self.bodies[j]), Some((b, e)) if b < va && va < e)
     }
 }
 
@@ -263,6 +276,22 @@ fn read_word(slot: &[u8], width: usize) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::super::{collect_entries, executable_sections, in_executable_section};
+
+    #[test]
+    fn exception_owner_matches_first_file_section_on_overlaps_and_gaps() {
+        let mut sections: Vec<_> = (1u64..=16).map(|n| (n * 8, n * 8 + 6, vec![])).collect();
+        let check = |sections: &[(u64, u64, Vec<u8>)]| {
+            let owner = super::section_owner(sections);
+            for at in 0..140 {
+                assert_eq!(owner(at), sections.iter().position(|&(lo, hi, _)| lo <= at && at < hi));
+            }
+        };
+        check(&sections);
+        sections[0].1 = 36;
+        check(&sections);
+        sections.reverse();
+        check(&sections);
+    }
 
     const HANDLER: u64 = 0x140001060; // address-taken, described by nothing else
     const LABEL: u64 = 0x140001040; // interior to dispatch's .pdata record

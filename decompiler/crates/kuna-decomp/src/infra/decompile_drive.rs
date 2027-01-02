@@ -3895,7 +3895,7 @@ pub fn extract_type_definitions(arch: &Architecture, fd: &Funcdata) -> Vec<TypeI
 
 /// (kuna `globalref`) A global the printed C names: by address (`&dat_2b080`),
 /// or, for the header to check its declaration against, directly (`dat_2b080`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GlobalInfo {
     /// The byte address the name stands for.
     pub address: u64,
@@ -3939,6 +3939,24 @@ impl GlobalInfo {
     /// Where the global is. Equal addresses in two memories are two places.
     pub fn place(&self) -> (Option<&crate::kuna_dataspace::DataSpace>, u64) {
         (self.space.as_ref(), self.address)
+    }
+}
+
+/// Keep the printer's first occurrence order and exact record equality. Small
+/// lists use the allocation-free linear check; large lists build an index once.
+fn push_global_info(
+    out: &mut Vec<GlobalInfo>,
+    seen: &mut Option<crate::kuna_fasthash::FxHashSet<GlobalInfo>>,
+    global: GlobalInfo,
+) {
+    let novel = if out.len() < 32 {
+        !out.contains(&global)
+    } else {
+        let seen = seen.get_or_insert_with(|| out.iter().cloned().collect());
+        seen.insert(global.clone())
+    };
+    if novel {
+        out.push(global);
     }
 }
 
@@ -3989,10 +4007,9 @@ pub fn extract_global_objects(arch: &Architecture) -> Vec<GlobalInfo> {
     let direct = plan.direct_objects().map(|(address, ty, elem)| info(data, address, ty, false, true, false, elem));
     let separate =
         plan.separate_objects().iter().map(|o| info(o.space, o.start, &o.ty, o.agnostic, true, false, o.elem));
+    let mut seen = None;
     for g in direct.chain(separate) {
-        if !out.contains(&g) {
-            out.push(g);
-        }
+        push_global_info(&mut out, &mut seen, g);
     }
     for object in print.named_global_references().objects() {
         let crate::kuna_namedglobals::Object { space, address, name, ty, accessed } = object;
@@ -4013,7 +4030,7 @@ pub fn extract_global_objects(arch: &Architecture) -> Vec<GlobalInfo> {
                 read_as: Vec::new(),
                 space: apart(space),
             };
-            if !out.contains(&g) { out.push(g); }
+            push_global_info(&mut out, &mut seen, g);
         }
     }
     out

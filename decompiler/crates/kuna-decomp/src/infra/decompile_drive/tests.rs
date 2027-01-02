@@ -16,6 +16,36 @@ use super::{
 };
 
 #[test]
+fn global_record_index_matches_ordered_exact_deduplication() {
+    use super::{push_global_info, GlobalInfo};
+    use crate::kuna_dataspace::DataSpace;
+    let records: Vec<_> = (0..128).map(|i| GlobalInfo {
+        address: (i % 43) as u64,
+        name: format!("dat_{}", i % 43),
+        declaration: format!("int dat_{}", i % 43),
+        size: 4,
+        unknown: false,
+        direct: i % 3 == 0,
+        aggregate: false,
+        elem: false,
+        integer: true,
+        read_as: Vec::new(),
+        space: (i % 2 == 0).then(|| DataSpace { name: "data".into(), unit: 1 }),
+    }).collect();
+    let mut expected = Vec::new();
+    let mut actual = Vec::new();
+    let mut seen = None;
+    for record in records.iter().chain(records.iter().rev()) {
+        if !expected.contains(record) {
+            expected.push(record.clone());
+        }
+        push_global_info(&mut actual, &mut seen, record.clone());
+    }
+    assert!(seen.is_some());
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn aggregate_stack_storage_accepts_only_fully_contained_pieces() {
     assert!(stack_storage_contains(-88, 32, -88, 8));
     assert!(stack_storage_contains(-88, 32, -64, 8));

@@ -599,6 +599,7 @@ fn listing_seeds_for_language(
     language: Option<&str>,
 ) -> Vec<u64> {
     let execs = crate::entry::executable_sections(file);
+    let executable = crate::entry::executable_membership(&execs);
     let entries = match language {
         Some(language) => crate::entry::collect_entries_for_language(file, bytes, language),
         None => crate::entry::collect_entries(file, bytes),
@@ -607,7 +608,7 @@ fn listing_seeds_for_language(
         .into_iter()
         .chain(crate::loader::elfv1::Descriptors::code_words(file))
         .chain(entries)
-        .filter(|&vma| crate::entry::in_executable_section(&execs, vma))
+        .filter(|&vma| executable(vma))
         .collect();
     seeds.sort_unstable();
     seeds.dedup();
@@ -692,13 +693,14 @@ pub fn run_deferred_entry_passes_without_image(
         listing: None,
         image_path,
     };
+    let fact_filter = view.as_ref().map(|view| view.fact_filter());
     let mut split: Vec<(&'static str, AnalysisOutput)> = deferred_entry_passes()
         .iter()
         .filter(|pass| enabled(pass.id()))
         .map(|pass| {
             let mut out = pass.run(&ctx);
-            if let Some(view) = &view {
-                crate::loader::kuna_relocrebase::retain_in_image(&mut out, view);
+            if let Some(filter) = &fact_filter {
+                filter(&mut out);
             }
             (pass.id(), out)
         })
@@ -930,11 +932,12 @@ pub fn run_listing_consumers_replaying_observed(
     }
     if !arch.kuna_seeded_entries.is_empty() {
         let execs = crate::entry::executable_sections(&file);
+        let executable = crate::entry::executable_membership(&execs);
         let seeded: Vec<u64> = arch
             .kuna_seeded_entries
             .iter()
             .copied()
-            .filter(|&vma| crate::entry::in_executable_section(&execs, vma))
+            .filter(|&vma| executable(vma))
             .collect();
         vouched.extend(seeded.iter().copied());
         seeds.extend(seeded);
@@ -956,13 +959,14 @@ pub fn run_listing_consumers_replaying_observed(
     // Gated by the same flag, so x86-64 (funcstart_patterns off) is unchanged.
     if arch.analysis_listing && arch.analysis_funcstart_patterns {
         let execs = crate::entry::executable_sections(&file);
+        let executable = crate::entry::executable_membership(&execs);
         let patterns = crate::entry::full_pattern_starts(&file);
         let pattern_set: std::collections::BTreeSet<u64> = patterns.iter().copied().collect();
         vouched.extend(committed_entries.iter().copied().filter(|vma| !pattern_set.contains(vma)));
         seeds.extend(
             patterns
                 .into_iter()
-                .filter(|&vma| crate::entry::in_executable_section(&execs, vma)),
+                .filter(|&vma| executable(vma)),
         );
         // (kuna `armdiscseed`) ...and with the entries the LOAD-TIME oracles already
         // committed, which `listing_seeds` cannot see. It rebuilds the seed set from
@@ -979,7 +983,7 @@ pub fn run_listing_consumers_replaying_observed(
             committed_entries
                 .iter()
                 .copied()
-                .filter(|&vma| crate::entry::in_executable_section(&execs, vma)),
+                .filter(|&vma| executable(vma)),
         );
         seeds.sort_unstable();
         seeds.dedup();
@@ -989,11 +993,12 @@ pub fn run_listing_consumers_replaying_observed(
     // without them `noreturn_propagate` never concludes their no-return.
     if !cold_entries.is_empty() {
         let execs = crate::entry::executable_sections(&file);
+        let executable = crate::entry::executable_membership(&execs);
         seeds.extend(
             cold_entries
                 .iter()
                 .copied()
-                .filter(|&vma| crate::entry::in_executable_section(&execs, vma)),
+                .filter(|&vma| executable(vma)),
         );
         seeds.sort_unstable();
         seeds.dedup();
@@ -1864,10 +1869,10 @@ pub fn run_default_analyses(
     // when `--option listing on` (default-off ⇒ `None` ⇒ no decode work, byte
     // -identical to today). Owned here so it outlives the pass loop, borrowed
     // read-only by every consumer pass via `ctx.listing`.
-    let seeds = listing_seeds_for_language(&file, bytes, Some(arch.get_description()));
-    let listing = arch
-        .analysis_listing
-        .then(|| crate::listing::Listing::build_without_image(&file, arch, translate, &seeds));
+    let listing = arch.analysis_listing.then(|| {
+        let seeds = listing_seeds_for_language(&file, bytes, Some(arch.get_description()));
+        crate::listing::Listing::build_without_image(&file, arch, translate, &seeds)
+    });
     let ctx = AnalysisCtx {
         file: &file,
         bytes,
@@ -1936,10 +1941,10 @@ fn collect_per_pass(
     // real-ELF bootstrap is byte-identical to today. The `Listing` is owned here
     // (same lifetime shape as `file`), outlives the pass loop, and is borrowed
     // read-only by every consumer pass via `ctx.listing`.
-    let seeds = listing_seeds_for_language(&file, bytes, Some(arch.get_description()));
-    let listing = arch
-        .analysis_listing
-        .then(|| crate::listing::Listing::build_without_image(&file, arch, translate, &seeds));
+    let listing = arch.analysis_listing.then(|| {
+        let seeds = listing_seeds_for_language(&file, bytes, Some(arch.get_description()));
+        crate::listing::Listing::build_without_image(&file, arch, translate, &seeds)
+    });
     let ctx = AnalysisCtx {
         file: &file,
         bytes,
@@ -1950,6 +1955,7 @@ fn collect_per_pass(
     };
     let format = file.format();
     let ambiguous = crate::loader::kuna_mipsabi::ambiguous_imports(&file);
+    let fact_filter = view.as_ref().map(|view| view.fact_filter());
     let mut split: Vec<(&'static str, AnalysisOutput)> = passes_for(compiler, format)
         .iter()
         .filter(|pass| load_pass_enabled(pass.id()))
@@ -1959,8 +1965,8 @@ fn collect_per_pass(
             }
             let mut out = pass.run(&ctx);
             out.exclude_ambiguous_mips_imports(&ambiguous);
-            if let Some(view) = &view {
-                crate::loader::kuna_relocrebase::retain_in_image(&mut out, view);
+            if let Some(filter) = &fact_filter {
+                filter(&mut out);
             }
             (pass.id(), out)
         })

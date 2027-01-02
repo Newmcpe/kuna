@@ -281,6 +281,37 @@ pub fn pointer_width(
     }
 }
 
+/// Test many addresses against the union of half-open image ranges. Keep the
+/// original records intact: other consumers need their order and boundaries.
+/// A wrapped end, like an empty range, matched nothing in the linear test.
+pub(crate) fn address_membership<'a, T>(
+    records: &'a [T],
+    bounds: impl Fn(&T) -> (u64, u64) + 'a,
+) -> impl Fn(u64) -> bool + 'a {
+    let index = (records.len() > 8).then(|| {
+        let mut ranges: Vec<_> = records.iter().map(&bounds).filter(|&(lo, hi)| lo < hi).collect();
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, kept| {
+            if next.0 > kept.1 {
+                return false;
+            }
+            kept.1 = kept.1.max(next.1);
+            true
+        });
+        ranges
+    });
+    move |addr| match &index {
+        None => records.iter().any(|r| {
+            let (lo, hi) = bounds(r);
+            lo <= addr && addr < hi
+        }),
+        Some(ranges) => {
+            let end = ranges.partition_point(|&(lo, _)| lo <= addr);
+            end != 0 && addr < ranges[end - 1].1
+        }
+    }
+}
+
 /// The `(start, end)` of each code region, as
 /// [`crate::entry::executable_sections`] gives them for an object file.
 pub(crate) fn executable_ranges(view: &dyn ImageView) -> Vec<(u64, u64)> {

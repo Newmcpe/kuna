@@ -20,7 +20,7 @@
 //! its chain's target. A thunk with a name of its own keeps its own prototype
 //! recovery: its source signature need not be the target's.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use kuna_decomp::database::SymbolId;
 
@@ -76,6 +76,7 @@ pub(super) fn commit(
     jumps: &BTreeMap<u64, u64>,
 ) -> KunaResult<BTreeSet<u64>> {
     let mut renamed = BTreeSet::new();
+    let mut suffixes = HashMap::new();
     for _ in 0..MAX_CHAIN_HOPS {
         let mut names: Vec<(SymbolId, Address, String)> = Vec::new();
         for (&thunk, &target) in jumps {
@@ -99,16 +100,37 @@ pub(super) fn commit(
             break;
         }
         for (sid, addr, base) in names {
-            let name = (0..)
-                .map(|n| if n == 0 { base.clone() } else { format!("{base}_{n}") })
-                .find(|name| !name_taken(prog, name))
-                .expect("an unbounded suffix range has a free name");
+            let name = available_name(base, &mut suffixes, |name| name_taken(prog, name));
             prog.arch_mut().symboltab.rename_symbol(sid, &name)?;
             renamed.insert(addr.get_offset());
             prog.register_symbol(&name, addr, NameOrigin::new(NameSource::Composed));
         }
     }
     Ok(renamed)
+}
+
+/// During `commit` only placeholder spellings can disappear. Every occupied
+/// `j_` spelling stays occupied, including across chain rounds. Another base
+/// can still take a future suffix (e.g. `j_f_1`), so check each new candidate.
+fn available_name(
+    base: String,
+    suffixes: &mut HashMap<String, usize>,
+    mut taken: impl FnMut(&str) -> bool,
+) -> String {
+    // The usual single thunk has no collision and needs no map entry.
+    let mut next = match suffixes.get(&base) {
+        Some(&next) => next,
+        None if !taken(&base) => return base,
+        None => 1,
+    };
+    loop {
+        let name = format!("{base}_{next}");
+        if !taken(&name) {
+            suffixes.insert(base, next + 1);
+            return name;
+        }
+        next += 1;
+    }
 }
 
 /// Every `renamed` thunk of `jumps` takes what its chain's target carries for a
@@ -210,4 +232,39 @@ fn name_taken(prog: &ConsoleProgram, name: &str) -> bool {
         || prog.arch().symboltab.get_global_scope().is_some_and(|global| {
             !prog.arch().symboltab.find_by_name(global, name).is_empty()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thunk_suffixes_match_first_free_with_interleaved_targets() {
+        let mut taken = BTreeSet::from(["j_f_1".to_string(), "j_f_4".to_string()]);
+        let mut suffixes = HashMap::new();
+        for base in ["j_f", "j_f", "j_f_3", "j_f", "j_f_3", "j_f_6", "j_f", "j_f_3"] {
+            let expected = (0..)
+                .map(|n| if n == 0 { base.to_string() } else { format!("{base}_{n}") })
+                .find(|candidate| !taken.contains(candidate))
+                .unwrap();
+            let name = available_name(base.into(), &mut suffixes, |candidate| taken.contains(candidate));
+            assert_eq!(name, expected);
+            assert!(taken.insert(name));
+        }
+    }
+
+    #[test]
+    fn sibling_thunks_probe_each_suffix_once() {
+        let mut taken = BTreeSet::new();
+        let mut suffixes = HashMap::new();
+        let mut probes = 0;
+        for _ in 0..4096 {
+            let name = available_name("j_target".into(), &mut suffixes, |candidate| {
+                probes += 1;
+                taken.contains(candidate)
+            });
+            assert!(taken.insert(name));
+        }
+        assert_eq!(probes, 4097); // only the unsuffixed spelling is checked twice
+    }
 }

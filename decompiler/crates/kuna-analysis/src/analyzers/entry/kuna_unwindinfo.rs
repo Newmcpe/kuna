@@ -68,10 +68,11 @@ pub fn unwind_info_starts(file: &object::File, bytes: &[u8]) -> Vec<u64> {
     collect_thin(bytes, &mut raw);
 
     let execs = super::executable_sections(file);
+    let executable = super::executable_membership(&execs);
     let funcsyms = super::existing_function_addrs_for_file(file);
     let mut out: Vec<u64> = Vec::new();
     for vma in raw {
-        if vma == 0 || !super::in_executable_section(&execs, vma) {
+        if vma == 0 || !executable(vma) {
             continue;
         }
         if funcsyms.binary_search(&vma).is_ok() {

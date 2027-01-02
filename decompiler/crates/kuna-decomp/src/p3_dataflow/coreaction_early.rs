@@ -924,13 +924,11 @@ impl Action for ActionRedundBranch {
     }
     fn apply(&mut self, data: &mut Funcdata, _ctx: &mut ActionContext) -> ApplyResult {
         // C++ coreaction.cc:3650.
-        // The single-out **splice** path is realized (Funcdata::splice_block_basic
-        // exists, though it itself `Err`s on a trailing branch op — STUB(W3-op));
-        // the n-way `removeBranch` is a funcdata_block stub.
         // (kuna) A chain of blocks is spliced one by one, so its ops are numbered once at its
         // end, and loops and dominators once after all chains. Only the first splice can
         // change the block order that this scan follows.
         let mut ordered = false;
+        let mut clean_prefix = true;
         let mut stale = false;
         let mut grown = None;
         let mut i: i32 = 0;
@@ -949,13 +947,23 @@ impl Action for ActionRedundBranch {
                 // Do not splice a block coming from a single-exit switch — this
                 // prevents possible second-stage recovery.
                 if bl_size_in == 1 && !bl_is_entry && !bb_is_switch {
-                    // splice_block_basic Errs when the spliced block ends in a
-                    // branch op (STUB(W3-op)); a successful splice counts as a
-                    // change and resets the scan, exactly as C++ `i = -1`.
                     if let Some(done) = grown.take_if(|b| *b != bb) {
                         data.bb_set_order(done);
                     }
-                    if data.splice_block_only(bb).is_ok() {
+                    // Across single-in splices, earlier blocks retain the
+                    // same successors and in-degrees. Skip revisiting them
+                    // only if none attempted a splice: even a failed attempt
+                    // can flush the growing block's op order on a restart.
+                    // Probe only when this same block is already growing
+                    // and a full run could fit in the remaining list.
+                    let run = if ordered && clean_prefix && grown == Some(bb)
+                        && data.bblocks_get_size() - i > Funcdata::MIN_SPLICE_RUN
+                    {
+                        data.splice_ordered_run(i)
+                    } else {
+                        0
+                    };
+                    if run > 0 || data.splice_block_only(bb).is_ok() {
                         grown = Some(bb);
                         if ordered {
                             stale = true;
@@ -963,8 +971,11 @@ impl Action for ActionRedundBranch {
                             data.structure_reset();
                             ordered = true;
                         }
-                        self.base.count += 1;
+                        self.base.count += run.max(1);
+                        clean_prefix = true;
                         i = -1; // This removed one block, so reset i
+                    } else {
+                        clean_prefix = false;
                     }
                 }
                 i += 1;

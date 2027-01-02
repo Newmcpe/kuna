@@ -4842,3 +4842,6 @@ if-then, short-circuit, while-do, do-while and if-goto folds all require it.
 such a tree. The printer holds the last line (§9).
 
 The region structurer can also recognize long, single-entry chains of one-arm guards. It batches proven folds and compacts consumed components once, preserving fold and interruption order. Natural-loop membership queries reuse a dominator memo local to one head. A switch with a proven common exit transfers the corresponding edges together while preserving order and flags. Finalized large jump tables index the first label and count of each destination block.
+
+
+For a long eligible short-circuit OR chain, the structurer folds in original append order and compacts consumed components and shared-target predecessor slots together. It completes pending compaction upon interruption and retains ordinary folding for other graphs.

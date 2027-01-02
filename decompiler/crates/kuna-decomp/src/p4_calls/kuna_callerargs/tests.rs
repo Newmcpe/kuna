@@ -57,3 +57,34 @@ fn truth_values_with_one_computed_are_bool() {
     assert_eq!(agree(&[&a, &b]), Some((1, Ext::Bool)));
     assert_eq!(agree(&[&b, &b]), None);
 }
+
+#[test]
+fn latest_reports_match_retain_and_append_even_when_empty_or_reordered() {
+    let mut ledger = Ledger::default();
+    let mut reference = BTreeMap::<uintb, Vec<(uintb, uintb)>>::new();
+    for (caller, calls) in [
+        (4, vec![(1, 41), (2, 42), (1, 41)]),
+        (3, vec![(1, 31), (1, 32)]),
+        (5, vec![(1, 51), (2, 52)]),
+        (4, vec![(1, 43), (1, 43)]),
+        (3, vec![]),
+        (5, vec![(3, 53)]),
+        (3, vec![(1, 33)]),
+        (3, vec![]),
+        (4, vec![]),
+        (5, vec![]),
+    ] {
+        for sites in reference.values_mut() {
+            sites.retain(|&(owner, _)| owner != caller);
+        }
+        reference.retain(|_, sites| !sites.is_empty());
+        for &(callee, at) in &calls {
+            reference.entry(callee).or_default().push((caller, at));
+        }
+        ledger.replace_calls(caller, calls.into_iter()
+            .map(|(callee, at)| (callee, Site { caller, at, args: Vec::new() })).collect());
+        let actual: BTreeMap<_, Vec<_>> = ledger.sites_by_callee().into_iter()
+            .map(|(callee, sites)| (callee, sites.iter().map(|s| (s.caller, s.at)).collect())).collect();
+        assert_eq!(actual, reference);
+    }
+}

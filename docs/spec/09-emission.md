@@ -7408,3 +7408,6 @@ the one printed right before the step in the same block. `v = *p; p = &p[1];`
 prints `v = *p++;`, `*d = c; d = &d[1];` prints `*d++ = c;`. A step that goes
 through a copy the loop also compares (`v2 = &a0[1]; v1 += *a0; a0 = v2;`) is
 left as it is (`tests/stages/kuna-postinc.xml`).
+
+
+Large sorted direct-access lists use prefix maximum interval ends to bound global-reference overlap queries. Global result records retain first-occurrence order and exact record equality using a lookup index once the result list is large.

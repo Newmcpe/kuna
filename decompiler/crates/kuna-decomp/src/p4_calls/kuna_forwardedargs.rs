@@ -35,6 +35,7 @@ use crate::context::{OpId, VarnodeId};
 use crate::fspec::{effect_type, FuncProto, ParamEntry};
 use crate::funcdata::Funcdata;
 use crate::kuna_entryreads::overlaps;
+use crate::kuna_fasthash::FxHashSet;
 
 /// How many definitions one register is followed through before it counts as
 /// reaching the entry.
@@ -51,26 +52,53 @@ fn storage(e: &ParamEntry) -> (Address, int4) {
     (Address::new(std::rc::Rc::clone(e.get_space()), e.get_base()), e.get_size())
 }
 
+/// Membership covers all operations emitted by each call instruction, including
+/// copies that share its address. No iteration order is observed.
+enum CallAddresses {
+    Few(Vec<Address>),
+    Many(FxHashSet<Address>),
+}
+
+impl CallAddresses {
+    fn new(count: usize, addresses: impl Iterator<Item = Address>) -> Self {
+        if count <= 16 {
+            Self::Few(addresses.collect())
+        } else {
+            Self::Many(addresses.collect())
+        }
+    }
+
+    fn contains(&self, addr: &Address) -> bool {
+        match self {
+            Self::Few(calls) => calls.contains(addr),
+            Self::Many(calls) => calls.contains(addr),
+        }
+    }
+}
+
 /// Record what the argument registers of each indirect call may hold.
 pub(crate) fn capture(data: &mut Funcdata) {
     if data.kuna_has_forwardable() {
         return;
     }
-    let own: Vec<_> = registers(data.get_func_proto()).map(storage).collect();
-    let calls: Vec<Address> = (0..data.num_calls())
-        .filter_map(|i| data.obank().get(data.get_call_specs(i).get_op()))
-        .map(|o| o.get_addr().clone())
-        .collect();
-    let mut written = None;
+    let mut inputs = None;
     let mut found = Vec::new();
     for i in 0..data.num_calls() {
         let op = data.get_call_specs(i).get_op();
         let Some(o) = data.obank().get(op).filter(|o| o.code() == OpCode::CPUI_CALLIND) else { continue };
         let at = o.get_addr().clone();
-        let written = written.get_or_insert_with(|| storage_written(data, &calls));
+        let (own, calls, written) = inputs.get_or_insert_with(|| {
+            let own: Vec<_> = registers(data.get_func_proto()).map(storage).collect();
+            let addresses = (0..data.num_calls())
+                .filter_map(|i| data.obank().get(data.get_call_specs(i).get_op()))
+                .map(|o| o.get_addr().clone());
+            let calls = CallAddresses::new(data.num_calls() as usize, addresses);
+            let written = storage_written(data, &calls);
+            (own, calls, written)
+        });
         let held: Vec<_> = registers(data.get_call_specs(i).proto())
             .map(storage)
-            .filter_map(|(addr, size)| held(data, &own, &calls, written, op, &addr, size).map(|h| (addr, size, h)))
+            .filter_map(|(addr, size)| held(data, own, calls, written, op, &addr, size).map(|h| (addr, size, h)))
             .collect();
         found.push((at, held));
     }
@@ -87,7 +115,7 @@ pub enum Held {
 }
 
 /// The storage that instructions other than the calls at `calls` write.
-fn storage_written(data: &Funcdata, calls: &[Address]) -> Vec<(Address, int4)> {
+fn storage_written(data: &Funcdata, calls: &CallAddresses) -> Vec<(Address, int4)> {
     let mut written: Vec<(Address, int4)> = Vec::new();
     for v in data.vbank().iter_loc().filter_map(|id| data.vbank().get(id)) {
         let Some(def) = v.get_def().and_then(|d| data.obank().get(d)) else { continue };
@@ -107,7 +135,7 @@ fn storage_written(data: &Funcdata, calls: &[Address]) -> Vec<(Address, int4)> {
 fn held(
     data: &Funcdata,
     own: &[(Address, int4)],
-    calls: &[Address],
+    calls: &CallAddresses,
     written: &[(Address, int4)],
     op: OpId,
     addr: &Address,
@@ -237,4 +265,26 @@ pub(crate) fn may_be_missing(data: &Funcdata, op: OpId) -> bool {
             Held::Entry => declared.as_ref().is_none_or(|d| overlaps(d, a, *n)),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kuna_base::space::AddrSpace;
+    use std::rc::Rc;
+
+    #[test]
+    fn call_membership_matches_address_equality_across_sizes_and_duplicate_sites() {
+        let space = || Rc::new(AddrSpace::new(spacetype::IPTR_PROCESSOR, "ram", false, 4, 1, 1, 0, 0, 0));
+        let (ram, other) = (space(), space());
+        for n in [0, 1, 16, 17, 200] {
+            let calls: Vec<_> = (0..n).map(|i| Address::new(ram.clone(), i / 2)).collect();
+            let index = CallAddresses::new(calls.len(), calls.iter().cloned());
+            for i in 0..=n {
+                for addr in [Address::new(ram.clone(), i), Address::new(other.clone(), i)] {
+                    assert_eq!(index.contains(&addr), calls.contains(&addr));
+                }
+            }
+        }
+    }
 }

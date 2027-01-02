@@ -5258,3 +5258,6 @@ available to caller locals: the caller can reuse it immediately after the helper
 returns. Excising it as a caller callee-save slot would truncate a later buffer
 covering those bytes. The store itself retains ordinary dataflow and alias
 semantics, including an actual caller read of the saved RBP value.
+
+
+Wide PHIs of distinct simple highs can certify required-merge and Cover restrictions by sorting their disjoint covered block ranges. Shared blocks and special highs use the ordinary ordered tests. Large stack-pointer solvers index Varnode equation references and forward dynamic reachability through a dependency worklist. Shadow COPYs with acyclic COPY-only chains are grouped by their root and compared in original candidate order.

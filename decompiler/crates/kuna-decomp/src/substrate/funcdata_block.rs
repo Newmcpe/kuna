@@ -3862,6 +3862,50 @@ impl Funcdata {
     /// loops and dominators are out of date. The order of ops holds, and so does a reverse
     /// post-order of blocks, as `bl` is right in front of the block that joins it.
     pub fn splice_block_only(&mut self, bl: BlockId) -> KunaResult<()> {
+        self.splice_block_in_pass(bl, false)
+    }
+
+    pub(crate) const MIN_SPLICE_RUN: int4 = 16;
+
+    /// After the first reset, adjacent single-in successors can be retired
+    /// together. Verify the run before editing. In particular a MULTIEQUAL
+    /// rejection destroys the preceding jump, so leave it to the ordinary
+    /// action at its original scan position.
+    pub(crate) fn splice_ordered_run(&mut self, index: int4) -> int4 {
+        let size = self.bblocks_get_size();
+        let head = self.bblocks_get_block(index);
+        let mut prev = head;
+        let mut count = 0;
+        for i in index + 1..size {
+            let next = self.bblocks_get_block(i);
+            let source = self.bblocks_ref().block(prev);
+            let target = self.bblocks_ref().block(next);
+            if source.size_out() != 1 || source.is_switch_out() || source.get_out(0) != next
+                || target.size_in() != 1 || target.get_in(0) != prev || target.is_entry_point()
+                || target.get_flags() & block_flags::f_stack_scope_boundary != 0
+                || self.bb_op_head(next).is_some_and(|op| {
+                    self.obank().get(op).expect("splice run").code() == kuna_num::opcodes::OpCode::CPUI_MULTIEQUAL
+                })
+            {
+                break;
+            }
+            count += 1;
+            prev = next;
+        }
+        if count < Self::MIN_SPLICE_RUN {
+            return 0;
+        }
+
+        let mut done = 0;
+        while done < count && self.splice_block_in_pass(head, true).is_ok() {
+            done += 1;
+        }
+        let root = self.bblocks_root_pub();
+        self.bblocks_mut().finish_splice_run(root, (index + 1) as usize, done as usize);
+        done
+    }
+
+    fn splice_block_in_pass(&mut self, bl: BlockId, defer: bool) -> KunaResult<()> {
         // Validate the single-out / single-in chain.
         let outbl = {
             let mut o: Option<BlockId> = None;
@@ -3909,7 +3953,7 @@ impl Funcdata {
 
         self.merge_basic_range(bl, outbl); // Update the address cover
         let graph = self.bblocks_root_pub();
-        self.bblocks_mut().splice_block(graph, bl)
+        self.bblocks_mut().splice_block_in_pass(graph, bl, defer)
     }
 
     // -----------------------------------------------------------------------
@@ -5161,6 +5205,63 @@ mod tests {
         fd.structure_reset();
         assert_eq!(order(&fd), kept);
         assert_eq!(fd.bblocks_ref().block(end).get_immed_dom(), Some(b));
+    }
+
+    #[test]
+    fn ordered_splice_run_matches_scalar_ops_edges_and_stop_points() {
+        use crate::block::{block_flags, BlockKind};
+        let run = |batch: bool, barrier: usize| {
+            let mut fd = build_fd();
+            let rs = ramspace(&fd);
+            let root = fd.bblocks_root_pub();
+            let entry = fd.bblocks_mut().new_block_basic(root);
+            let b: Vec<_> = (0..35).map(|_| fd.bblocks_mut().new_block_basic(root)).collect();
+            let exit = fd.bblocks_mut().new_block_basic(root);
+            fd.bblocks_mut().add_edge(entry, b[0]);
+            fd.bblocks_mut().add_edge(entry, exit);
+            fd.bblocks_mut().set_start_block(root, entry);
+            let mut ops = Vec::new();
+            for (i, &id) in b.iter().enumerate() {
+                let pc = 0x1000 + 8 * i as u64;
+                fd.set_basic_block_range(id, &addr(&rs, pc), &addr(&rs, pc + 3));
+                let code = if i == 24 && barrier == 4 { OpCode::CPUI_MULTIEQUAL } else { OpCode::CPUI_COPY };
+                ops.push(term_op(&mut fd, id, code, 0, addr(&rs, pc)));
+                ops.push(term_op(&mut fd, id, OpCode::CPUI_BRANCH, pcodeop_flags::branch, addr(&rs, pc + 2)));
+                fd.bblocks_mut().add_edge(id, b.get(i + 1).copied().unwrap_or(exit));
+            }
+            let count = match barrier {
+                1 => { fd.bblocks_mut().block_mut(b[24]).set_flag(block_flags::f_stack_scope_boundary); 23 }
+                2 => { fd.bblocks_mut().block_mut(b[24]).set_flag(block_flags::f_entry_point); 23 }
+                3 => { fd.bblocks_mut().block_mut(b[24]).set_flag(block_flags::f_switch_out); 24 }
+                4 => 23,
+                _ => 34,
+            };
+            if batch {
+                assert_eq!(fd.splice_ordered_run(1), count);
+            } else {
+                for _ in 0..count {
+                    fd.splice_block_only(b[0]).unwrap();
+                }
+            }
+            fd.bb_set_order(b[0]);
+            let blocks = fd.bblocks_ref().block(root).get_list().to_vec();
+            let edges = blocks.iter().map(|&id| {
+                let node = fd.bblocks_ref().block(id);
+                let successors: Vec<_> = (0..node.size_out())
+                    .map(|j| (node.get_out(j), node.get_out_rev_index(j), node.get_out_label(j))).collect();
+                (node.get_flags(), successors)
+            }).collect::<Vec<_>>();
+            let BlockKind::Basic(data) = fd.bblocks_ref().block(b[0]).kind() else { unreachable!() };
+            let ranges = data.cover.iter().map(|r| (r.get_first(), r.get_last())).collect::<Vec<_>>();
+            let status = ops.iter().map(|&id| {
+                let op = fd.obank().get(id).unwrap();
+                (op.is_dead(), op.get_parent(), op.get_seq_num().get_order())
+            }).collect::<Vec<_>>();
+            (blocks, edges, ranges, status, fd.bb_ops(b[0]))
+        };
+        for barrier in 0..=4 {
+            assert_eq!(run(true, barrier), run(false, barrier), "barrier {barrier}");
+        }
     }
 
     #[test]

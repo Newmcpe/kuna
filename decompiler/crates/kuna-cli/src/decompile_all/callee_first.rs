@@ -125,7 +125,7 @@ pub(crate) fn decompile_callee_first(
     {
         let ledger = &mut prog.arch_mut().kuna_callerargs;
         *ledger = Default::default();
-        if let Some(expected) = callers {
+        if let Some(expected) = callers.filter(|expected| !expected.is_empty()) {
             ledger.expected = expected;
             ledger.recording = true;
         }
@@ -413,6 +413,9 @@ fn caller_args_round(
     #[expect(clippy::disallowed_types, reason = "Membership only; the ordered plan determines redo order.")]
     let changed: std::collections::HashSet<u64> =
         kuna_decomp::kuna_callerargs::decide(prog.arch_mut()).into_iter().collect();
+    // The following redos consume the statements. No further caller vote
+    // will read their direct-call reports.
+    prog.arch_mut().kuna_callerargs.recording = false;
     let queue: Vec<(usize, (i32, u64))> = plan
         .iter()
         .filter_map(|&(index, _)| {
@@ -437,7 +440,6 @@ fn caller_args_round(
             _ => slots.put(index, redo.again),
         }
     }
-    prog.arch_mut().kuna_callerargs.recording = false;
 }
 
 /// (kuna `calleereginputs custom`) Join the caller side listed before the pass

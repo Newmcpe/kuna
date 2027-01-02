@@ -10,7 +10,7 @@
 //! its own `set::iterator` into both trees.  Per ADR 0001 the Rust port stores
 //! `Varnode`s in a `Funcdata`-owned slotmap arena keyed by [`VarnodeId`]; here
 //! [`VarnodeBank`] owns that arena directly (the bank *is* the varnode store).
-//! `def` becomes `Option<OpId>`, `descend` a [`SmallVec`] of [`OpId`] with the
+//! `def` becomes `Option<OpId>`, `descend` an inline list of [`OpId`] with the
 //! exact C++ `push_back`/erase-by-value order. Each node caches its indexed
 //! class and definition sequence to reconstruct its [`LocKey`] and [`DefKey`].
 //!
@@ -167,10 +167,245 @@ pub mod addl_flags {
     pub const synthetic_literal: uint2 = 0x8000;
 }
 
-/// Number of inline `OpId` slots a `descend` list keeps before spilling to the
-/// heap.  Most varnodes have very few reads; this just trims allocations and
-/// has no semantic effect (order and contents match the C++ `list` exactly).
+/// Detached reader list used by total replacement.
 pub(crate) type DescendVec = SmallVec<[OpId; 2]>;
+
+/// Keep two readers inline, as in DescendVec. A large IOP can switch its
+/// backing storage without adding an index pointer to ordinary Varnodes.
+#[derive(Clone, Default)]
+enum ReaderStorage {
+    #[default]
+    Empty,
+    One(OpId),
+    Two([OpId; 2]),
+    Heap(Vec<OpId>),
+    Indexed(Box<IndexedReaders>),
+}
+
+impl std::fmt::Debug for ReaderStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IndexedReaders {
+    slots: Vec<OpId>,
+    index: ReaderIndex,
+}
+
+impl ReaderStorage {
+    #[inline]
+    fn as_slice(&self) -> &[OpId] {
+        match self {
+            Self::Empty => &[],
+            Self::One(op) => std::slice::from_ref(op),
+            Self::Two(ops) => ops,
+            Self::Heap(ops) => ops,
+            Self::Indexed(readers) => readers.index.readers(&readers.slots),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Two(_) => 2,
+            Self::Heap(ops) => ops.len(),
+            Self::Indexed(readers) => readers.index.live,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Heap(ops) => ops.is_empty(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, op: OpId) {
+        match self {
+            Self::Empty => *self = Self::One(op),
+            Self::One(first) => *self = Self::Two([*first, op]),
+            Self::Two(pair) => {
+                let mut ops = Vec::with_capacity(4);
+                ops.extend_from_slice(pair);
+                ops.push(op);
+                *self = Self::Heap(ops);
+            }
+            Self::Heap(ops) => ops.push(op),
+            Self::Indexed(readers) => readers.push(op),
+        }
+    }
+
+    #[inline]
+    fn erase_first(&mut self, op: OpId, loc: &Address) {
+        const MISSING: &str = "eraseDescend: op not in descend list (C++ would walk off the end)";
+        match self {
+            Self::One(first) if *first == op => *self = Self::Empty,
+            Self::Two([first, second]) if *first == op => *self = Self::One(*second),
+            Self::Two([first, second]) if *second == op => *self = Self::One(*first),
+            Self::Heap(ops) if ops.len() >= INDEX_READERS
+                && loc.get_space().is_some_and(|s| s.get_type() == spacetype::IPTR_IOP) =>
+            {
+                self.erase_indexed(op);
+            }
+            Self::Heap(ops) => {
+                let pos = ops.iter().position(|&o| o == op).expect(MISSING);
+                ops.remove(pos);
+            }
+            Self::Indexed(_) => self.erase_indexed(op),
+            _ => panic!("{MISSING}"),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn erase_indexed(&mut self, op: OpId) {
+        if let Self::Heap(ops) = self {
+            let index = ReaderIndex::new(ops);
+            let slots = std::mem::take(ops);
+            *self = Self::Indexed(Box::new(IndexedReaders { slots, index }));
+        }
+        let Self::Indexed(readers) = self else { unreachable!() };
+        readers.index.erase_first(op);
+        // Geometric shrinking bounds the slots scanned by twice the live
+        // length. A small or empty list never carries an index.
+        if readers.index.live < INDEX_READERS || readers.index.live <= readers.slots.len() / 2 {
+            *self = Self::Heap(readers.compact());
+        }
+    }
+
+    /// Keep a spilled allocation even if only a few stale entries remain.
+    fn into_detached(self) -> DescendVec {
+        match self {
+            Self::Empty => DescendVec::new(),
+            Self::One(op) => DescendVec::from_slice(&[op]),
+            Self::Two(ops) => DescendVec::from_buf(ops),
+            Self::Heap(ops) => DescendVec::from_vec(ops),
+            Self::Indexed(mut readers) => DescendVec::from_vec(readers.compact()),
+        }
+    }
+
+    fn from_detached(ops: DescendVec) -> Self {
+        if ops.spilled() {
+            return Self::Heap(ops.into_vec());
+        }
+        match ops.as_slice() {
+            [] => Self::Empty,
+            [op] => Self::One(*op),
+            [a, b] => Self::Two([*a, *b]),
+            _ => unreachable!("more than two inline readers"),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Heap(ops) => ops.clear(),
+            Self::Indexed(readers) => {
+                let mut ops = std::mem::take(&mut readers.slots);
+                ops.clear();
+                *self = Self::Heap(ops);
+            }
+            _ => *self = Self::Empty,
+        }
+    }
+}
+
+impl IndexedReaders {
+    #[cold]
+    #[inline(never)]
+    fn push(&mut self, op: OpId) {
+        self.index.push(op);
+        self.slots.push(op);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compact(&mut self) -> Vec<OpId> {
+        let mut slot = 0;
+        self.slots.retain(|_| {
+            let keep = self.index.present(slot);
+            slot += 1;
+            keep
+        });
+        std::mem::take(&mut self.slots)
+    }
+}
+
+/// One call can share its IOP annotation among thousands of INDIRECTs.
+/// Preserve the original reader order while erasing individual guards. Only
+/// large annotations pay for an index, and only on their first erase.
+const INDEX_READERS: usize = 64;
+
+#[derive(Debug, Clone, Default)]
+struct ReaderIndex {
+    /// First and last occurrence, since one op can read a Varnode twice.
+    ends: crate::kuna_fasthash::FxHashMap<OpId, (usize, usize)>,
+    /// The next occurrence of the same op, self for the last, MAX for a hole.
+    next: Vec<usize>,
+    live: usize,
+    /// Packed view for the rare traversal of a partially removed guard list.
+    view: OnceCell<Vec<OpId>>,
+}
+
+impl ReaderIndex {
+    fn new(readers: &[OpId]) -> Self {
+        let mut index = Self::default();
+        index.ends.reserve(readers.len());
+        index.next.reserve(readers.len());
+        for &op in readers {
+            index.push(op);
+        }
+        index
+    }
+
+    fn push(&mut self, op: OpId) {
+        self.view.take();
+        let i = self.next.len();
+        self.next.push(i);
+        let (_, tail) = self.ends.entry(op).or_insert((i, i));
+        self.next[*tail] = i;
+        *tail = i;
+        self.live += 1;
+    }
+
+    fn erase_first(&mut self, op: OpId) {
+        let (head, tail) = self.ends.get_mut(&op).expect("eraseDescend: op not in descend list");
+        self.view.take();
+        let i = *head;
+        if i == *tail {
+            self.ends.remove(&op);
+        } else {
+            *head = self.next[i];
+        }
+        self.next[i] = usize::MAX;
+        self.live -= 1;
+    }
+
+    fn present(&self, slot: usize) -> bool {
+        self.next[slot] != usize::MAX
+    }
+
+    /// Guard removal needs no traversal. The first iterator after a mutation
+    /// pays one linear scan, even if it reads only the first item.
+    #[cold]
+    fn readers(&self, slots: &[OpId]) -> &[OpId] {
+        self.view.get_or_init(|| {
+            let mut readers = Vec::with_capacity(self.live);
+            for (i, &op) in slots.iter().enumerate() {
+                if self.present(i) {
+                    readers.push(op);
+                }
+            }
+            readers
+        })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Comparator keys (ADR 0002): transcribe VarnodeCompareLocDef / DefLoc exactly
@@ -574,7 +809,7 @@ pub struct Varnode {
     /// Shared ordering snapshot for the location and definition indexes.
     lociter: Option<IndexedDef>,
     /// Every op reading this varnode as input (C++ `list<PcodeOp *> descend`)
-    descend: DescendVec,
+    descend: ReaderStorage,
     mapping: Option<Box<VariableMapping>>,
     /// Monotonic structural dirty generation. Bumped whenever the descend set
     /// changes or a reader op's opcode/inputs change in a way that alters a
@@ -668,7 +903,7 @@ impl Varnode {
             type_: if is_unknown_skeleton(&dt) { std::cell::OnceCell::new() } else { dt.into() },
             temp_type: None,
             lociter: None,
-            descend: SmallVec::new(),
+            descend: ReaderStorage::Empty,
             mapping: None,
             dirty_gen: 0,
             consumed: u64::MAX, // ~((uintb)0)
@@ -784,11 +1019,19 @@ impl Varnode {
     pub fn get_create_index(&self) -> uint4 {
         self.create_index
     }
+    #[cfg(test)]
+    fn reader_index(&self) -> Option<&ReaderIndex> {
+        let ReaderStorage::Indexed(readers) = &self.descend else { return None };
+        Some(&readers.index)
+    }
+
     /// Iterate the descendant (reading) op ids (C++ `beginDescend`/`endDescend`).
+    #[inline]
     pub fn descend_iter(&self) -> impl Iterator<Item = OpId> + '_ {
-        self.descend.iter().copied()
+        self.descend.as_slice().iter().copied()
     }
     /// Number of descendants.
+    #[inline]
     pub fn num_descend(&self) -> usize {
         self.descend.len()
     }
@@ -1496,12 +1739,7 @@ impl Varnode {
     /// and would walk off the end (UB) if `op` is absent; here that is a
     /// caught internal-invariant violation (panic per ADR 0004).
     fn erase_descend(&mut self, op: OpId) {
-        let pos = self
-            .descend
-            .iter()
-            .position(|&o| o == op)
-            .expect("eraseDescend: op not in descend list (C++ would walk off the end)");
-        self.descend.remove(pos);
+        self.descend.erase_first(op, &self.loc);
         self.dirty_gen = self.dirty_gen.wrapping_add(1);
         self.set_flags(varnode_flags::coverdirty);
     }
@@ -2119,12 +2357,13 @@ impl VarnodeBank {
 
     /// Full replacement owns the reader list until it restores any unconsumed reads.
     pub(crate) fn take_readers(&mut self, vn: VarnodeId) -> Option<DescendVec> {
-        Some(std::mem::take(&mut self.arena.get_mut(vn)?.descend))
+        let node = self.arena.get_mut(vn)?;
+        Some(std::mem::take(&mut node.descend).into_detached())
     }
 
     pub(crate) fn restore_readers(&mut self, vn: VarnodeId, readers: DescendVec) {
         debug_assert!(self.arena[vn].descend.is_empty());
-        self.arena[vn].descend = readers;
+        self.arena[vn].descend = ReaderStorage::from_detached(readers);
     }
 
     /// As in erase_descend, mark each removal in order even when the list is detached.
@@ -3720,6 +3959,199 @@ mod tests {
         bank.add_descend(v, o0).unwrap();
         bank.erase_descend(v, o0);
         assert_eq!(bank.get(v).unwrap().descend_iter().collect::<Vec<_>>(), vec![o2, o0]);
+    }
+
+    #[test]
+    fn reader_index_does_not_enlarge_ordinary_mappings() {
+        use std::mem::size_of;
+        type WithoutIndex = (Option<SharedHigh>, Option<Cover>, Option<crate::database::SymbolId>);
+        assert_eq!(size_of::<ReaderStorage>(), size_of::<DescendVec>());
+        assert_eq!(size_of::<VariableMapping>(), size_of::<WithoutIndex>());
+    }
+
+    #[test]
+    fn ordinary_readers_match_smallvec_across_inline_spill_and_detach() {
+        let m = build_manager();
+        let mut v = Varnode::new(4, Address::new(space(&m, 2), 0x900), dt(4));
+        v.set_spacebase();
+        let mut sm: slotmap::SlotMap<OpId, ()> = slotmap::SlotMap::with_key();
+        let ops: Vec<_> = (0..100).map(|_| sm.insert(())).collect();
+        let mut expected = DescendVec::new();
+        let verify = |v: &mut Varnode, expected: &DescendVec| {
+            assert_eq!(v.num_descend(), expected.len());
+            assert_eq!(v.has_no_descend(), expected.is_empty());
+            assert!(v.reader_index().is_none());
+            assert_eq!(v.descend_iter().collect::<Vec<_>>(), expected.as_slice());
+            assert_eq!(format!("{:?}", v.descend), format!("{expected:?}"));
+            let ptr = v.descend.as_slice().as_ptr();
+            let detached = std::mem::take(&mut v.descend).into_detached();
+            assert_eq!(&detached, expected);
+            assert_eq!(detached.spilled(), expected.spilled());
+            if detached.spilled() {
+                assert_eq!(detached.as_ptr(), ptr);
+            }
+            v.descend = ReaderStorage::from_detached(detached);
+            if expected.spilled() {
+                assert_eq!(v.descend.as_slice().as_ptr(), ptr);
+            }
+            assert_eq!(v.descend.as_slice(), expected.as_slice());
+        };
+        verify(&mut v, &expected);
+        for n in [1, 2, 2, 3, 150] {
+            for i in 0..n {
+                let op = ops[i % ops.len()];
+                expected.push(op);
+                v.add_descend(op).unwrap();
+                verify(&mut v, &expected);
+            }
+            while !expected.is_empty() {
+                let op = expected[expected.len() / 2];
+                expected.remove(expected.iter().position(|&x| x == op).unwrap());
+                v.erase_descend(op);
+                verify(&mut v, &expected);
+            }
+        }
+        expected.push(ops[0]);
+        v.add_descend(ops[0]).unwrap();
+        expected.clear();
+        v.destroy_descend();
+        verify(&mut v, &expected);
+    }
+
+    #[test]
+    fn indexed_iop_preserves_explicit_cover_across_detach_and_clear() {
+        let mut m = build_manager();
+        m.insert_space(Rc::new(kuna_base::space::IopSpace::new(4))).unwrap();
+        let mut bank = VarnodeBank::new(&m, 0).unwrap();
+        let id = bank.create(8, Address::new(space(&m, 4), 0x900), dt(8));
+        let mut sm: slotmap::SlotMap<OpId, ()> = slotmap::SlotMap::with_key();
+        let ops: Vec<_> = (0..INDEX_READERS + 8).map(|_| sm.insert(())).collect();
+        for &op in &ops {
+            bank.add_descend(id, op).unwrap();
+        }
+        let mut cover = Cover::new();
+        cover.add_def_point(None, true);
+        bank.get_mut(id).unwrap().set_cover(cover.clone());
+        bank.erase_descend(id, ops[0]);
+        let v = bank.get_mut(id).unwrap();
+        assert!(v.reader_index().is_some());
+        assert_eq!(v.cover(), Some(&cover));
+        let snapshot = v.clone();
+        v.clear_cover();
+        assert!(v.cover().is_none());
+        assert_eq!(v.descend_iter().collect::<Vec<_>>(), ops[1..]);
+        assert_eq!(snapshot.cover(), Some(&cover));
+        v.set_cover(Cover::new());
+        assert!(v.reader_index().is_some());
+        assert_eq!(v.cover(), Some(&Cover::new()));
+
+        let readers = bank.take_readers(id).unwrap();
+        assert_eq!(readers.as_slice(), &ops[1..]);
+        let v = bank.get(id).unwrap();
+        assert!(v.reader_index().is_none());
+        assert_eq!(v.cover(), Some(&Cover::new()));
+        bank.restore_readers(id, readers);
+        bank.erase_descend(id, ops[1]);
+        bank.get_mut(id).unwrap().set_cover(cover.clone());
+        bank.destroy_descend(id);
+        let v = bank.get_mut(id).unwrap();
+        assert_eq!(v.cover(), Some(&cover));
+        assert!(v.has_no_descend());
+        v.clear_cover();
+        assert!(v.mapping.is_none());
+    }
+
+    #[test]
+    fn shared_iop_reader_view_is_lazy_and_invalidated_on_both_edits() {
+        let space = Rc::new(kuna_base::space::IopSpace::new(4));
+        let mut v = Varnode::new(8, Address::new(space, 0x900), dt(8));
+        let mut sm: slotmap::SlotMap<OpId, ()> = slotmap::SlotMap::with_key();
+        let mut expected: Vec<_> = (0..INDEX_READERS + 8).map(|_| sm.insert(())).collect();
+        for &op in &expected {
+            v.add_descend(op).unwrap();
+        }
+        v.erase_descend(expected.remove(6));
+        assert_eq!(v.num_descend(), expected.len());
+        assert!(v.reader_index().unwrap().view.get().is_none());
+        assert_eq!(v.descend_iter().collect::<Vec<_>>(), expected);
+        assert_eq!(format!("{:?}", v.descend), format!("{expected:?}"));
+        assert!(v.reader_index().unwrap().view.get().is_some());
+
+        let duplicate = expected[3];
+        v.add_descend(duplicate).unwrap();
+        expected.push(duplicate);
+        assert!(v.reader_index().unwrap().view.get().is_none());
+        assert_eq!(v.descend_iter().collect::<Vec<_>>(), expected);
+        let snapshot = v.clone();
+        v.erase_descend(duplicate);
+        assert!(v.reader_index().unwrap().view.get().is_none());
+        assert_eq!(snapshot.descend_iter().collect::<Vec<_>>(), expected);
+        expected.remove(3);
+        assert_eq!(v.descend_iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn shared_iop_reader_removals_match_ordered_erase_and_notify_each_change() {
+        let mut m = build_manager();
+        m.insert_space(Rc::new(kuna_base::space::IopSpace::new(4))).unwrap();
+        let mut bank = VarnodeBank::new(&m, 0).unwrap();
+        let id = bank.create(8, Address::new(space(&m, 4), 0x900), dt(8));
+        let mut sm: slotmap::SlotMap<OpId, ()> = slotmap::SlotMap::with_key();
+        let ops: Vec<_> = (0..100).map(|_| sm.insert(())).collect();
+        let mut expected = Vec::new();
+        for i in 0..400 {
+            let op = ops[i % ops.len()];
+            bank.add_descend(id, op).unwrap();
+            expected.push(op);
+        }
+        assert!(bank.get(id).unwrap().reader_index().is_none());
+        let high = HighVariableId(1);
+        bank.get_mut(id).unwrap().set_high(high, 0);
+        let mut step = 0;
+        while !expected.is_empty() {
+            let op = expected[(37 * step + 11) % expected.len()];
+            let first = expected.iter().position(|&o| o == op).unwrap();
+            expected.remove(first);
+            bank.get_mut(id).unwrap().clear_cover_dirty();
+            let generation = bank.dirty_gen(id);
+            bank.erase_descend(id, op);
+            assert_eq!(bank.dirty_gen(id), generation + 1);
+            assert!(bank.get(id).unwrap().is_cover_dirty_flag());
+            assert_eq!(bank.take_cover_dirty_highs(), [high]);
+            if step == 0 {
+                let v = bank.get_mut(id).unwrap();
+                v.clear_cover();
+                assert!(v.reader_index().is_some());
+            }
+            if step == 25 {
+                let readers = bank.take_readers(id).unwrap();
+                assert_eq!(readers.as_slice(), expected.as_slice());
+                assert!(bank.get(id).unwrap().has_no_descend());
+                bank.restore_readers(id, readers);
+            }
+            if step % 5 == 0 && step < 300 {
+                bank.add_descend(id, op).unwrap();
+                expected.push(op);
+                assert_eq!(bank.take_cover_dirty_highs(), [high]);
+            }
+            let v = bank.get(id).unwrap();
+            assert_eq!(v.num_descend(), expected.len());
+            assert_eq!(v.has_no_descend(), expected.is_empty());
+            assert_eq!(v.descend_iter().collect::<Vec<_>>(), expected);
+            let mut it = v.descend_iter();
+            let n = expected.len() / 2;
+            assert_eq!(it.nth(n), expected.get(n).copied());
+            assert_eq!(it.count(), expected.len().saturating_sub(n + 1));
+            step += 1;
+        }
+        for &op in &ops {
+            bank.add_descend(id, op).unwrap();
+        }
+        bank.erase_descend(id, ops[0]);
+        let snapshot = bank.get(id).unwrap().clone();
+        bank.destroy_descend(id);
+        assert!(bank.get(id).unwrap().has_no_descend());
+        assert_eq!(snapshot.descend_iter().collect::<Vec<_>>(), ops[1..]);
     }
 
     /// A free (non-spacebase) varnode rejects a second descendant.

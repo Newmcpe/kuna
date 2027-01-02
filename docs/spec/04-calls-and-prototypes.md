@@ -14339,3 +14339,6 @@ turning off both options preserves the original flow for auditing. Similar
 application names and explicit type-assertion panics are outside this list.
 
 The pending indirect tail-call ledger indexes waiting callers and tracks which destinations have been filed and settled. Recording or restoring an affected destination updates its callers. Only ready callers are drained, in the same order as the previous fixpoint.
+
+
+Forwarded argument capture indexes call addresses for a large call list when indirect calls require membership checks. ARM narrow-argument evidence keeps each caller's latest ordered report and transposes the reports once for the final decisions. First-function prototype lookup stops at the first qualifying symbol in the ordered name range, with ordinary scope shadowing.

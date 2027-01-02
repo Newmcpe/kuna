@@ -736,6 +736,50 @@ fn kept_row_loads_follow_the_sanity_truncation_and_the_dispatched_cut_rows() {
 }
 
 #[test]
+fn switch_targets_use_first_slot_in_address_order() {
+    for n in [5, 37] {
+        let mut fd = build_fd();
+        let root = fd.bblocks_root_pub();
+        let parent = fd.bblocks_mut().new_block_basic(root);
+        let jump = mk_op(&mut fd, 1, 0x1000, OpCode::CPUI_BRANCHIND);
+        fd.op_insert_end(jump, parent);
+        let mut targets = Vec::new();
+        for i in 0..=n {
+            let b = fd.bblocks_mut().new_block_basic(root);
+            let op = mk_op(&mut fd, 1, 0x2000 + i as u64, OpCode::CPUI_RETURN);
+            fd.op_insert_end(op, b);
+            if i != n {
+                fd.bblocks_mut().add_edge(parent, b);
+            }
+            targets.push((b, op));
+        }
+        fd.bblocks_mut().add_edge(parent, targets[1].0);
+        let at = |i: usize| Address::new(ram_space(&fd), 0x2000 + i as u64);
+        let mut jt = JumpTable::new(at(0));
+        jt.indirect = Some(jump);
+        let resolve = |addr: &Address| Ok(targets[(addr.get_offset() - 0x2000) as usize].1);
+        let destinations: Vec<_> = (0..n).rev().chain([3, 1, 3, 1]).collect();
+        jt.addresstable = destinations.iter().copied().map(at).collect();
+        jt.switch_over(&fd, resolve).unwrap();
+        let switch = fd.bblocks_ref().block(parent);
+        let mut expected = Vec::new();
+        for (i, &destination) in destinations.iter().enumerate() {
+            let slot = (0..switch.size_out()).find(|&j| switch.get_out(j) == targets[destination].0).unwrap();
+            expected.push((slot, i as int4));
+        }
+        expected.sort();
+        let positions = |jt: &JumpTable| jt.block2addr.iter()
+            .map(|pair| (pair.block_position, pair.address_index)).collect::<Vec<_>>();
+        assert_eq!(positions(&jt), expected);
+        assert_eq!(jt.last_block, 1);
+        assert_eq!(jt.default_block, 1); // Equal counts at slots 1 and 3.
+        jt.addresstable[2] = at(n);
+        assert!(jt.switch_over(&fd, resolve).is_err());
+        assert_eq!(positions(&jt), [((n - 1) as int4, 0), ((n - 2) as int4, 1)]);
+    }
+}
+
+#[test]
 fn switch_index_ranges_match_scans_through_edits_and_reordered_edges() {
     let mut fd = build_fd();
     let root = fd.bblocks_root_pub();

@@ -190,6 +190,69 @@ fn stacksolver_solves_add_chain() {
 }
 
 #[test]
+fn stacksolver_index_and_dynamic_reachability_match_linear_scan() {
+    for n in [8, 31, 32, 96] {
+        let mut fd = build_fd();
+        let bl = new_block(&mut fd);
+        let mut vars = vec![make_sp_in(&mut fd)];
+        let mut ops = Vec::new();
+        // The chain runs backwards in location order and closes a loop.
+        // Its first two variables stay fixed, even at a mixed merge.
+        for i in 1..n {
+            let (opcode, inputs) = if i == 2 { (OpCode::CPUI_MULTIEQUAL, 2) } else { (OpCode::CPUI_COPY, 1) };
+            let op = mk_op(&mut fd, bl, 0x10 + i as u64, inputs, opcode);
+            let out = fd.new_varnode(SP_SIZE, &reg_addr(&fd, SP_OFF), None);
+            fd.op_set_output(op, out).unwrap();
+            vars.push(out);
+            ops.push(op);
+        }
+        let mut edges = Vec::new();
+        for i in 1..n {
+            let from = if i == 1 { 0 } else if i == n - 1 { 2 } else { i + 1 };
+            fd.op_set_input(ops[i - 1], vars[from], 0).unwrap();
+            edges.push((from, i));
+        }
+        fd.op_set_input(ops[1], vars[1], 1).unwrap();
+        edges.push((1, 2));
+        let mut solver = StackSolver::new();
+        solver.build(&fd, &stack_space(&fd), 0).unwrap();
+        assert_eq!(solver.vnlist, vars);
+        for &vn in &vars {
+            assert_eq!(solver.index_of(vn), vars.iter().position(|&v| v == vn).map(|i| i as int4));
+        }
+        assert_eq!(solver.index_of(fd.new_constant(SP_SIZE, 4)), None);
+        let mut expected = vec![false; n];
+        expected[n - 1] = true;
+        solver.dynamic.clone_from(&expected);
+        loop {
+            let before = expected.clone();
+            for &(from, to) in &edges {
+                if expected[from] {
+                    expected[to] = true;
+                }
+            }
+            if expected == before {
+                break;
+            }
+        }
+        let equations: Vec<_> = edges.iter().map(|&(from, to)| StackEqn {
+            var1: to as int4, var2: from as int4, rhs: 0,
+        }).collect();
+        solver.eqs = equations.clone();
+        solver.guess = equations.clone();
+        solver.host_guess = equations;
+        solver.spread_dynamic(&fd);
+        assert_eq!(solver.dynamic, expected);
+        for retained in [&solver.eqs, &solver.guess, &solver.host_guess] {
+            assert_eq!(retained.len(), edges.len() - 1);
+            for (eq, &(from, to)) in retained.iter().zip(&edges) {
+                assert_eq!((eq.var2, eq.var1), (from as int4, to as int4));
+            }
+        }
+    }
+}
+
+#[test]
 fn stacksolver_propagate_uses_guess_for_indirect() {
     // An INDIRECT-defined spacebase ref with no call spec -> the rhs=4 guess.
     let mut fd = build_fd();

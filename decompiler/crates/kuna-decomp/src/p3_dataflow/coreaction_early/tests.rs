@@ -318,6 +318,28 @@ fn late_donothing_apply_skips_non_delayed_blocks() {
 // -----------------------------------------------------------------------------
 
 #[test]
+fn redundbranch_counts_ordered_run_after_first_reset() {
+    let mut fd = build_fd();
+    let root = fd.bblocks_root_pub();
+    let entry = fd.bblocks_mut().new_block_basic(root);
+    let chain: Vec<_> = (0..65).map(|_| fd.bblocks_mut().new_block_basic(root)).collect();
+    let exit = fd.bblocks_mut().new_block_basic(root);
+    fd.bblocks_mut().set_start_block(root, entry);
+    fd.bblocks_mut().add_edge(entry, chain[0]);
+    fd.bblocks_mut().add_edge(entry, exit);
+    for pair in chain.windows(2) {
+        fd.bblocks_mut().add_edge(pair[0], pair[1]);
+    }
+    fd.bblocks_mut().add_edge(chain[64], exit);
+    let mut act = ActionRedundBranch::boxed("base");
+    act.apply(&mut fd, &mut ActionContext::new());
+    assert_eq!(act.base().count, 64);
+    assert_eq!(fd.bblocks_ref().block(root).get_list(), &[entry, chain[0], exit]);
+    assert_eq!(fd.bblocks_ref().block(chain[0]).get_out(0), exit);
+    assert_eq!(fd.bblocks_ref().block(exit).get_immed_dom(), Some(entry));
+}
+
+#[test]
 fn redundbranch_splices_single_in_single_out_chain() {
     // entry -> bl -> out, with bl single-out and out single-in, no branch op in
     // bl: the C++ single-out arm calls spliceBlockBasic which merges out into bl

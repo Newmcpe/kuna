@@ -2363,6 +2363,12 @@ impl BlockGraph {
     /// Splice the given FlowBlock together with its single output
     /// (C++ `BlockGraph::spliceBlock`, `block.cc:1600`).
     pub fn splice_block(&mut self, graph_id: BlockId, bl: BlockId) -> KunaResult<()> {
+        self.splice_block_in_pass(graph_id, bl, false)
+    }
+
+    /// A consecutive run leaves the isolated successors in the root list
+    /// until finish_splice_run disposes of the whole range in order.
+    pub(crate) fn splice_block_in_pass(&mut self, graph_id: BlockId, bl: BlockId, defer: bool) -> KunaResult<()> {
         let mut outbl: Option<BlockId> = None;
         if self.arena[bl].size_out() == 1 {
             let o = self.arena[bl].get_out(0);
@@ -2386,9 +2392,20 @@ impl BlockGraph {
         for _ in 0..szout {
             self.move_out_edge(outbl, 0, bl);
         }
-        self.remove_block(graph_id, outbl);
+        if !defer {
+            self.remove_block(graph_id, outbl);
+        }
         self.arena[bl].flags = fl1 | fl2;
         Ok(())
+    }
+
+    pub(crate) fn finish_splice_run(&mut self, graph_id: BlockId, first: usize, count: usize) {
+        let mut list = std::mem::take(&mut self.arena[graph_id].list);
+        for id in list.drain(first..first + count) {
+            debug_assert_eq!((self.arena[id].size_in(), self.arena[id].size_out()), (0, 0));
+            self.arena.remove(id);
+        }
+        self.arena[graph_id].list = list;
     }
 
     /// Set the entry point FlowBlock for the graph (C++ `BlockGraph::setStartBlock`,
@@ -2989,6 +3006,63 @@ impl BlockGraph {
         self.force_output_num(ret, 2); // All conditions must have two outputs
         self.force_false_edge(ret, out0)?;
         Ok(ret)
+    }
+
+    /// Fold a proven chain of simple OR tests. Every adjacent pair is
+    /// eligible, so the first live test with a test successor wins in the
+    /// growing component list. The last test never gains a test successor.
+    pub(crate) fn fold_or_chain(
+        &mut self,
+        root: BlockId,
+        common: BlockId,
+        mut expired: impl FnMut() -> bool,
+    ) -> bool {
+        let mut complete = true;
+        let mut cursor = 0;
+        while cursor < self.arena[root].list.len() {
+            let a = self.arena[root].list[cursor];
+            cursor += 1;
+            if self.arena[a].parent != Some(root) || self.arena[a].size_out() != 2 {
+                continue;
+            }
+            let b = self.arena[a].get_false_out();
+            if self.arena[b].size_out() != 2 {
+                continue;
+            }
+            if expired() {
+                complete = false;
+                break;
+            }
+
+            // self_identify would first redirect a's true edge, then b's
+            // false and true edges. Keep the first incoming slot and label,
+            // OR both incoming labels on the outgoing mirror only, and leave
+            // a hole at b's slot instead of shifting all later ones.
+            let cond = self.arena.insert(FlowBlock::new_kind(BlockKind::Condition { opc: OpCode::CPUI_INT_OR }));
+            let first = self.arena[a].get_out_rev_index(1);
+            self.replace_in_edge(common, first, cond);
+            let second = self.arena[b].outofthis.pop().expect("second OR edge");
+            let removed = &mut self.arena[common].intothis[second.reverse_index as usize];
+            removed.point = None;
+            let label = removed.label;
+            self.identify_fold(root, cond, &[a, b], true);
+            self.arena[cond].outofthis[0].label |= label;
+            // force_false_edge also toggles f_flip_path.
+            self.swap_edges(cond);
+        }
+
+        // Restore the exact graph after any prefix, including a budget stop.
+        let mut incoming = std::mem::take(&mut self.arena[common].intothis);
+        let mut slot = 0;
+        incoming.retain(|edge| {
+            let Some(from) = edge.point else { return false };
+            self.arena[from].outofthis[edge.reverse_index as usize].reverse_index = slot;
+            slot += 1;
+            true
+        });
+        self.arena[common].intothis = incoming;
+        self.finish_deferred_folds(root);
+        complete
     }
 
     /// Build a new BlockIfGoto collapsing the given condition

@@ -2891,13 +2891,28 @@ impl Database {
     /// `Funcdata*`); the function-data-on-symbol subsystem is W5, so this returns the
     /// `SymbolId` of the FunctionSymbol — the stable handle whose parked
     /// `inline_func`/`no_return` flags stand in for the lazily-built `FuncProto`.
-    pub fn query_function_by_name(&self, scope: ScopeId, nm: &str) -> Option<SymbolId> {
-        for sid in self.query_by_name(scope, nm) {
-            if matches!(self.symbols[sid].kind, SymbolKind::Function { .. }) {
-                return Some(sid);
+    pub fn query_function_by_name(&self, mut scope: ScopeId, nm: &str) -> Option<SymbolId> {
+        use std::ops::Bound::{Included, Unbounded};
+        // Walk only as far as the first function in name-dedup order. DWARF
+        // may publish one prototype for every member of a large overload set.
+        loop {
+            let lo = NameKey { name: nm.to_string(), name_dedup: 0 };
+            let mut found = false;
+            for (key, &sid) in self.scopes[scope].nametree.range((Included(lo), Unbounded)) {
+                if key.name != nm {
+                    break;
+                }
+                found = true;
+                if matches!(self.symbols[sid].kind, SymbolKind::Function { .. }) {
+                    return Some(sid);
+                }
             }
+            if found {
+                // Even a scope containing only data shadows the parent name.
+                return None;
+            }
+            scope = self.scopes[scope].parent?;
         }
-        None
     }
 
     /// Set the `FuncProto::is_inline` flag for a FunctionSymbol (C++
@@ -5546,6 +5561,27 @@ mod tests {
     }
 
     // --- query walk through scope hierarchy ---
+
+    #[test]
+    fn first_function_lookup_respects_data_shadowing_and_dedup_order() {
+        let m = build_manager();
+        let (mut db, global) = db_with_global(m.num_spaces());
+        let child = db.find_create_scope(Scope::hash_scope_name(0, "child"), "child", Some(global), m.num_spaces()).unwrap();
+        let addr = |n: u64| Address::new(space(&m, 2), 0x1000 + n * 16);
+        let parent = db.add_function(global, &addr(0), "helper", 1, dt(1)).unwrap();
+        assert_eq!(db.query_function_by_name(child, "helper"), Some(parent));
+        db.add_symbol(child, "helper", dt(4)).unwrap();
+        assert_eq!(db.query_function_by_name(child, "helper"), None);
+        for n in 1..=64 {
+            db.add_function(child, &addr(n), "helper", 1, dt(1)).unwrap();
+        }
+        let expected = db.query_by_name(child, "helper").into_iter()
+            .find(|&sid| matches!(db.symbol(sid).kind, SymbolKind::Function { .. }));
+        assert!(expected.is_some());
+        assert_eq!(db.query_function_by_name(child, "helper"), expected);
+        db.rename_symbol(expected.unwrap(), "other").unwrap();
+        assert_eq!(db.query_function_by_name(child, "helper"), db.find_by_name(child, "helper").get(1).copied());
+    }
 
     #[test]
     fn query_by_name_walks_to_parent() {

@@ -123,6 +123,9 @@ struct ProgramSymbol {
     origin: Option<NameOrigin>,
 }
 
+mod kuna_nameslots;
+use kuna_nameslots::NameSlots;
+
 /// (kuna) The console's function-symbol stream: the records in registration
 /// order, plus an index from each name to the slots holding it.
 ///
@@ -142,9 +145,9 @@ struct ProgramSymbol {
 struct SymbolStream {
     /// Registration order, with a tombstone wherever a record was replaced.
     records: Vec<Option<ProgramSymbol>>,
-    /// The live slots of each name, ascending. A tombstoned slot is never
-    /// listed: `remove_name` drops the whole entry as it tombstones.
-    by_name: HashMap<String, Vec<usize>>,
+    /// Registration order within each name. Large overload sets also index
+    /// their live slots by address for DWARF replacements.
+    by_name: HashMap<String, NameSlots>,
     live: usize,
     /// Changes with every mutation; [`ConsoleProgram::function_entries_shared`]
     /// keys its cache on it.
@@ -169,8 +172,10 @@ impl SymbolStream {
 
     fn push(&mut self, mut sym: ProgramSymbol) {
         sym.ordinal = next_revision();
-        self.by_name.entry(sym.name.clone()).or_default().push(self.records.len());
+        let slots = self.by_name.entry(sym.name.clone()).or_default();
+        let slot = self.records.len();
         self.records.push(Some(sym));
+        slots.push(slot, &self.records);
         self.live += 1;
         self.revision = next_revision();
     }
@@ -180,7 +185,7 @@ impl SymbolStream {
     fn remove_name(&mut self, name: &str) {
         let Some(stale) = self.by_name.remove(name) else { return };
         self.revision = next_revision();
-        for slot in stale {
+        for &slot in stale.ordered() {
             if self.records[slot].take().is_some() {
                 self.live -= 1;
             }
@@ -193,17 +198,8 @@ impl SymbolStream {
     fn remove_name_at(&mut self, name: &str, addr: &Address) {
         let Some(slots) = self.by_name.get_mut(name) else { return };
         self.revision = next_revision();
-        let records = &mut self.records;
-        let mut removed = 0;
-        slots.retain(|&slot| {
-            let here = records[slot].as_ref().is_some_and(|record| record.addr == *addr);
-            if here {
-                records[slot] = None;
-                removed += 1;
-            }
-            !here
-        });
-        if slots.is_empty() {
+        let removed = slots.remove_at(addr, &mut self.records);
+        if slots.ordered().is_empty() {
             self.by_name.remove(name);
         }
         self.live -= removed;
@@ -226,8 +222,8 @@ impl SymbolStream {
         self.live -= removed;
         let records = &self.records;
         self.by_name.retain(|_, slots| {
-            slots.retain(|&slot| records[slot].is_some());
-            !slots.is_empty()
+            slots.retain_live(records);
+            !slots.ordered().is_empty()
         });
         self.revision = next_revision();
         self.compact();
@@ -269,14 +265,15 @@ impl SymbolStream {
 
     /// The first record of `name` sitting at `addr`, if any.
     fn lookup_at(&self, name: &str, addr: &Address) -> Option<&ProgramSymbol> {
-        self.slots_of(name).find(|record| record.addr == *addr)
+        let slot = self.by_name.get(name)?.first_at(addr, &self.records)?;
+        self.records[slot].as_ref()
     }
 
     fn slots_of(&self, name: &str) -> impl Iterator<Item = &ProgramSymbol> {
         self.by_name
             .get(name)
             .into_iter()
-            .flatten()
+            .flat_map(NameSlots::ordered)
             .filter_map(|&slot| self.records[slot].as_ref())
     }
 
@@ -9644,6 +9641,42 @@ mod symbolstream_tests {
         assert_eq!(at_two.provenance, EntryProvenance::UndefinedExternal);
         assert!(stream.lookup_at("dup", &Address::new(Rc::clone(&sp), 3)).is_none());
         assert!(stream.lookup_at("absent", &Address::new(Rc::clone(&sp), 1)).is_none());
+    }
+
+    #[test]
+    fn indexed_overloads_match_linear_replacement_retain_and_compaction() {
+        let sp = space();
+        let other = space();
+        let mut expected: Vec<_> = (0..96).map(|off| sym(&sp, "helper", off)).collect();
+        let mut duplicate = sym(&sp, "helper", 0);
+        duplicate.origin = Some(NameOrigin::new(NameSource::DebugInfo));
+        expected.extend([duplicate, sym(&other, "helper", 0), sym(&sp, "keep", 0)]);
+        let mut stream = SymbolStream::from_loader(expected.clone());
+        for i in 0..400 {
+            let addr = Address::new(sp.clone(), i * 31 % 96);
+            let first = expected.iter().find(|r| r.name == "helper" && r.addr == addr);
+            assert_eq!(stream.lookup_at("helper", &addr).map(|r| &r.origin), first.map(|r| &r.origin));
+            let mut replacement = sym(&sp, "helper", addr.get_offset());
+            replacement.origin = Some(NameOrigin::new(NameSource::DebugInfo));
+            expected.retain(|r| r.name != "helper" || r.addr != addr);
+            expected.push(replacement.clone());
+            stream.remove_name_at("helper", &addr);
+            stream.push(replacement);
+            if i == 42 || i == 223 {
+                let keep = |r: &ProgramSymbol| r.addr.get_offset() % 3 != 1;
+                stream.retain(keep);
+                expected.retain(keep);
+            }
+            assert_eq!(stream.len(), expected.len());
+            assert!(stream.iter().map(|r| (&r.name, &r.addr, &r.origin))
+                .eq(expected.iter().map(|r| (&r.name, &r.addr, &r.origin))));
+            assert!(stream.slots_of("helper").map(|r| &r.addr)
+                .eq(expected.iter().filter(|r| r.name == "helper").map(|r| &r.addr)));
+        }
+        assert!(stream.lookup_at("helper", &Address::new(other, 0)).is_some());
+        stream.remove_name("helper");
+        assert_eq!(names(&stream), ["keep"]);
+        assert_eq!(stream.len(), 1);
     }
 
     /// However many times a name is re-registered, exactly one record stays live,

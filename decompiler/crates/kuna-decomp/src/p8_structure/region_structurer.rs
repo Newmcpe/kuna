@@ -95,6 +95,8 @@ fn round_cap(num_nodes: int4) -> i64 {
     2 * n * n + 64
 }
 
+const MIN_OR_TESTS: int4 = 32;
+
 /// SAILR H2 post-dominator cap: skip the (per-edge) post-dominator recomputation
 /// when more than this many candidate edges are in the bucket (angr
 /// `SAILRStructurer.postdom_max_edges`, default 10).  Bounds the H2 cost so the
@@ -930,7 +932,8 @@ impl<'a> RegionStructurer<'a> {
         // angr phoenix._analyze: iterate until one node remains.
         self.graph.clear_visit_count(self.graph_id);
 
-        let cap = round_cap(self.size());
+        let initial_size = self.size();
+        let cap = round_cap(initial_size);
 
         // (a1 pre-pass) short-circuit / condition folding (Inc 5).  Ghidra
         // `CollapseStructure::collapseAll` runs `collapseConditions` — which is
@@ -949,6 +952,17 @@ impl<'a> RegionStructurer<'a> {
             precond_rounds += 1;
             if precond_rounds > cap {
                 break; // hang-guard; main loop's fallback still converges
+            }
+            if precond_rounds == 1 && initial_size >= MIN_OR_TESTS + 2 {
+                if let Some(common) = self.or_chain_clause() {
+                    if !self.graph.fold_or_chain(self.graph_id, common, || {
+                        deadline.is_some_and(crate::decompile_drive::budget_spent)
+                    }) {
+                        crate::decompile_drive::note_budget_site(|| "region structuring".to_string());
+                        return Ok(false);
+                    }
+                    continue;
+                }
             }
             if !self.match_acyclic_short_circuit_conditions()? {
                 break;
@@ -1470,6 +1484,88 @@ impl<'a> RegionStructurer<'a> {
             }
         }
         Ok(false)
+    }
+
+    /// A complete OR chain needs no negations or relaxed conditions. Require
+    /// every binary component to be on the single-entry chain. Its last false
+    /// successor and the common true successor cannot start another fold.
+    fn or_chain_clause(&self) -> Option<BlockId> {
+        use crate::block::{block_flags, BlockType};
+        let mut entry = None;
+        let mut tests = 0;
+        let mut arms = 0;
+        for &id in self.graph.block(self.graph_id).get_list() {
+            let node = self.graph.block(id);
+            if node.get_parent() != Some(self.graph_id)
+                || node.get_flags() & (block_flags::f_mark | block_flags::f_mark2) != 0
+                || node.is_switch_out() || node.is_interior_goto_target() || node.has_interior_goto()
+                || node.size_out() > 2
+            {
+                return None;
+            }
+            if node.size_out() != 2 {
+                arms += 1;
+                if arms > 3 {
+                    return None;
+                }
+                continue;
+            }
+            // All but the two arms and optional return must reach the
+            // same true target. Reject ordinary branches on the first test.
+            if tests == 0 && self.graph.block(node.get_true_out()).size_in() < self.size() - 3 {
+                return None;
+            }
+            if node.get_type() != BlockType::Copy || node.size_in() > 1 || self.is_complex(id)
+                || crate::p8_structure::kuna_o0jumps::id_of(node.get_out_label(1)) != 0
+            {
+                return None;
+            }
+            if node.size_in() == 0 && entry.replace(id).is_some() {
+                return None;
+            }
+            tests += 1;
+        }
+        if tests < MIN_OR_TESTS {
+            return None;
+        }
+        let mut test = entry?;
+        let common = self.graph.block(test).get_true_out();
+        let clause = self.graph.block(common);
+        if clause.size_in() != tests || clause.size_out() > 1 || clause.get_parent() != Some(self.graph_id) {
+            return None;
+        }
+        for _ in 0..tests {
+            let node = self.graph.block(test);
+            if node.size_out() != 2 || node.get_true_out() != common {
+                return None;
+            }
+            for slot in 0..2 {
+                let target = self.graph.block(node.get_out(slot));
+                let rev = node.get_out_rev_index(slot);
+                if !node.is_loop_dag_out(slot) || node.is_loop_out(slot)
+                    || target.get_parent() != Some(self.graph_id) || !(0..target.size_in()).contains(&rev)
+                    || target.get_in(rev) != test || target.get_in_rev_index(rev) != slot
+                    || node.get_out_label(slot) != target.get_in_label(rev)
+                {
+                    return None;
+                }
+            }
+            test = node.get_false_out();
+        }
+        let other = self.graph.block(test);
+        if test == common || other.size_in() != 1 {
+            return None;
+        }
+        // Two terminal arms, or two arms leading to the same return.
+        match (arms, other.size_out(), clause.size_out()) {
+            (2, 0, 0) => Some(common),
+            (3, 1, 1) if other.get_out(0) == clause.get_out(0) => {
+                let exit = self.graph.block(other.get_out(0));
+                (exit.get_parent() == Some(self.graph_id) && exit.size_in() == 2 && exit.size_out() == 0
+                    && other.is_loop_dag_out(0) && clause.is_loop_dag_out(0)).then_some(common)
+            }
+            _ => None,
+        }
     }
 
     /// Attempt to fold the cascading condition rooted at `bl` (port of Ghidra
@@ -3607,6 +3703,90 @@ mod tests {
             g.add_edge(b[s], b[d]);
         }
         (g, root, b)
+    }
+
+    fn or_chain(n: usize) -> (BlockGraph, BlockId, Vec<BlockId>) {
+        use crate::block::edge_flags;
+        let (mut g, root, _) = graph(0, &[]);
+        let mut b = Vec::new();
+        for i in 0..n + 3 {
+            let basic = g.arena.insert(FlowBlock::new());
+            let copy = g.new_block_copy(root, basic);
+            g.block_mut(copy).set_index(i as int4);
+            b.push(copy);
+        }
+        for i in 0..n {
+            g.add_edge(b[i], b[i + 1]);
+            g.set_out_edge_flag(b[i], 0, edge_flags::f_tree_edge);
+        }
+        for i in (0..n).rev() {
+            g.add_edge(b[i], b[n + 1]);
+            let label = if i % 2 == 0 { edge_flags::f_cross_edge } else { edge_flags::f_tree_edge };
+            g.set_out_edge_flag(b[i], 1, label);
+        }
+        g.add_edge(b[n], b[n + 2]);
+        g.add_edge(b[n + 1], b[n + 2]);
+        (g, root, b)
+    }
+
+    #[test]
+    fn or_chain_matches_each_budget_prefix_and_component_order() {
+        let n = 33;
+        let run = |order: usize, stop: usize, batch: bool| {
+            let (mut g, root, b) = or_chain(n);
+            let mut list = b.clone();
+            if order == 1 {
+                list.reverse();
+            } else if order == 2 {
+                for i in 0..list.len() {
+                    list.swap(i, (i * 13 + 5) % b.len());
+                }
+            }
+            g.kuna_set_components(root, list);
+            let mut st = RegionStructurer::new(&mut g, root);
+            let common = st.or_chain_clause().unwrap();
+            assert_eq!(common, b[n + 1]);
+            if batch {
+                let mut rounds = 0;
+                let complete = st.graph.fold_or_chain(root, common, || {
+                    rounds += 1;
+                    rounds > stop
+                });
+                assert_eq!(complete, stop == n - 1);
+            } else {
+                for _ in 0..stop {
+                    assert!(st.match_acyclic_short_circuit_conditions().unwrap());
+                }
+            }
+            assert!(st.pending_flips.is_empty() && st.condfolded.is_empty());
+            assert_eq!(g.side_entries, 0);
+            format!("{:?}", g.arena.iter().collect::<Vec<_>>())
+        };
+        for order in 0..3 {
+            for stop in 0..n {
+                assert_eq!(run(order, stop, true), run(order, stop, false), "{order} {stop}");
+            }
+        }
+    }
+
+    #[test]
+    fn or_chain_rejects_mixed_polarities_complex_tests_and_side_entries() {
+        let (mut small, root, _) = or_chain(31);
+        assert!(RegionStructurer::new(&mut small, root).or_chain_clause().is_none());
+        for case in 0..7 {
+            let (mut g, root, b) = or_chain(32);
+            let mut st = RegionStructurer::new(&mut g, root);
+            match case {
+                0 => st.graph.swap_edges(b[23]),
+                1 => st.graph.set_out_edge_flag(b[8], 0, crate::block::edge_flags::f_back_edge),
+                2 => st.graph.set_out_edge_flag(b[8], 1, crate::block::edge_flags::f_goto_edge),
+                3 => st.graph.add_edge(b[32], b[10]),
+                4 => st.graph.block_mut(b[10]).set_mark(),
+                5 => st.graph.switch_out_edge(b[32], 0, b[32]),
+                _ => { st.complex_blocks.insert(st.graph.block(b[9]).get_copy().unwrap()); }
+            }
+            assert!(st.or_chain_clause().is_none());
+        }
     }
 
     fn diamonds(n: usize) -> (BlockGraph, BlockId, Vec<BlockId>) {

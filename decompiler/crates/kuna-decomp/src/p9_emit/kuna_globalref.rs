@@ -182,6 +182,8 @@ pub struct Plan {
     trace: bool,
     numeric: HashSet<uintb>,
     direct: Vec<Direct>,
+    /// Running maximum of the exclusive ends, built only for large queried plans.
+    direct_ends: std::cell::OnceCell<Vec<u64>>,
     /// Unnamed storage outside the code space. Its declaration does not depend
     /// on the image's sections, which describe the code space.
     separate: Vec<Separate>,
@@ -302,6 +304,7 @@ pub fn plan(fd: &Funcdata, arch: &Architecture, mode: GlobalRefMode, is_c: bool)
         trace,
         numeric,
         direct,
+        direct_ends: Default::default(),
         separate,
         has_separate,
         data_separate: manage.get_default_data_space().is_some_and(|s| crate::kuna_dataspace::is_separate(manage, s)),
@@ -483,7 +486,7 @@ impl Plan {
             }
         };
         let size = decl_type.get_size().max(1) as u64;
-        if self.direct.iter().any(|d| overlaps(d, off, size) && !same_object(d, off, size, &decl_type)) {
+        if self.overlapping(off, size).any(|d| !same_object(d, off, size, &decl_type)) {
             return Err(Refusal::DirectAccess);
         }
         let minted = self.minted.entry(off).or_insert(Minted { decl_type, unknown, array: false });
@@ -558,8 +561,8 @@ impl Plan {
         // (kuna `elemptr`) An indexed address is an array only where the function
         // does not also read or write its first element by name: that name would
         // be the array. It is then the scalar's address, `(&dat_5c000)[i]`.
-        let array = self.indexed.contains(&off) && !unknown && !self.direct.iter().any(|d| overlaps(d, off, size));
-        if let Some(d) = self.direct.iter().find(|d| overlaps(d, off, size) && !same_object(d, off, size, &decl_type)) {
+        let array = self.indexed.contains(&off) && !unknown && self.overlapping(off, size).next().is_none();
+        if let Some(d) = self.overlapping(off, size).find(|d| !same_object(d, off, size, &decl_type)) {
             if self.trace {
                 eprintln!(
                     "[globalref-direct] {} 0x{off:x} decl={}:{} direct=0x{:x}:{}:{}",
@@ -619,17 +622,43 @@ impl Plan {
     /// as, when no symbol names it and the rule typed it an element pointer:
     /// the one type this function reads and writes it at.
     pub fn declared_type(&self, off: u64) -> Option<Rc<Datatype>> {
-        if !self.on || !self.direct.iter().filter(|d| overlaps(d, off, 1)).all(|d| d.unnamed && d.elem) {
+        if !self.on || !self.overlapping(off, 1).all(|d| d.unnamed && d.elem) {
             return None;
         }
         self.direct_type_at(off)
+    }
+
+    /// Direct accesses come from one space in location order and stay fixed
+    /// throughout printing. A wide access may start far below the query, so
+    /// discard a prefix only if *all* its accesses have ended. Keep the
+    /// original order and exact overlap test, including saturated endpoints.
+    fn overlapping(&self, off: u64, size: u64) -> impl Iterator<Item = &Direct> {
+        let mut window = self.direct.as_slice();
+        if window.len() >= 32 {
+            let ends = self.direct_ends.get_or_init(|| {
+                if !window.is_sorted_by_key(|d| d.start) {
+                    return Vec::new();
+                }
+                let mut end = 0;
+                window.iter().map(|d| {
+                    end = end.max(d.start.saturating_add(d.size));
+                    end
+                }).collect()
+            });
+            if !ends.is_empty() {
+                let hi = window.partition_point(|d| d.start < off.saturating_add(size));
+                let lo = ends[..hi].partition_point(|&end| end <= off);
+                window = &window[lo..hi];
+            }
+        }
+        window.iter().filter(move |d| overlaps(d, off, size))
     }
 
     /// The one type this function reads or writes the storage at `off` at,
     /// when every direct access that touches it starts there at that type.
     fn direct_type_at(&self, off: u64) -> Option<Rc<Datatype>> {
         let mut found: Option<&Direct> = None;
-        for d in self.direct.iter().filter(|d| overlaps(d, off, 1)) {
+        for d in self.overlapping(off, 1) {
             match found {
                 None if d.start == off => found = Some(d),
                 Some(f) if d.start == off && d.size == f.size && same_type(&d.ty, &f.ty) => {}

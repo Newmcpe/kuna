@@ -11,7 +11,7 @@ use std::rc::Rc;
 use kuna_base::space::{spacetype, AddrSpace, AddrSpaceManager};
 
 /// A memory apart from the one code is in.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DataSpace {
     pub name: String,
     /// Bytes per address of the space.

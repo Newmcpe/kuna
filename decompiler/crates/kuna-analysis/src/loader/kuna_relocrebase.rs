@@ -97,6 +97,13 @@ impl RebasedView {
     pub fn contains(&self, addr: u64) -> bool {
         self.ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi)
     }
+
+    /// Share a membership index across the analysis passes using this view.
+    /// Borrow the ranges for its lifetime so an edit cannot stale the index.
+    pub(crate) fn fact_filter(&self) -> impl Fn(&mut AnalysisOutput) + '_ {
+        let keep = crate::kuna_imageview::address_membership(&self.ranges, |&range| range);
+        move |out| retain_matching_facts(out, &keep)
+    }
 }
 
 /// Build the rebased analyzer-tier view of `file`, or `None` when this object is
@@ -464,8 +471,11 @@ fn write_uint(b: &mut [u8], at: usize, width: usize, value: u64) -> Option<()> {
 /// for the one exception (a [`crate::pass::NoReturnFact`] keeps its name, which
 /// is the commit's fallback resolution key, and only loses its address).
 pub fn retain_in_image(out: &mut AnalysisOutput, view: &RebasedView) {
-    let keep = |a: u64| view.contains(a);
-    let keep_range = |&(lo, hi): &(u64, u64)| view.contains(lo) && (hi <= lo || view.contains(hi - 1));
+    view.fact_filter()(out);
+}
+
+fn retain_matching_facts(out: &mut AnalysisOutput, keep: &impl Fn(u64) -> bool) {
+    let keep_range = |&(lo, hi): &(u64, u64)| keep(lo) && (hi <= lo || keep(hi - 1));
 
     out.symbols.retain(|s| keep(s.addr));
     out.go_chanrecv2 = out.go_chanrecv2.filter(|&addr| keep(addr));
@@ -505,6 +515,30 @@ pub fn retain_in_image(out: &mut AnalysisOutput, view: &RebasedView) {
 mod tests {
     use super::*;
     use crate::loader::reloc_object::RELOC_BASE;
+
+    #[test]
+    fn indexed_fact_filter_keeps_endpoint_rules_and_noreturn_names() {
+        let view = RebasedView {
+            bytes: vec![],
+            ranges: vec![(80, 90), (12, 14), (10, 20), (10, 15), (90, 92), (65, 65),
+                         (35, 40), (50, 60), (38, 42), (u64::MAX - 3, 4)],
+        };
+        let filter = view.fact_filter();
+        let mut output = AnalysisOutput::default();
+        output.entries = (0..100).rev().chain([u64::MAX - 2, 10]).collect();
+        let expected: Vec<_> = output.entries.iter().copied().filter(|&v| view.contains(v)).collect();
+        output.fde_bodies = vec![(10, 20), (10, 21), (11, 92), (50, 50), (41, 32), (9, 20)];
+        output.noreturn.push(crate::pass::NoReturnFact { addr: 21, name: "exit".into() });
+        filter(&mut output);
+        assert_eq!(output.entries, expected);
+        assert_eq!(output.fde_bodies, [(10, 20), (11, 92), (50, 50), (41, 32)]);
+        assert_eq!(output.noreturn[0].addr, 0);
+        assert_eq!(output.noreturn[0].name, "exit");
+        let mut next = AnalysisOutput::default();
+        next.entries = vec![14, 21, 91];
+        filter(&mut next);
+        assert_eq!(next.entries, [14, 91]);
+    }
 
     /// The gate is a process-global env var, so the test that toggles it and the
     /// tests that read it must not run concurrently.

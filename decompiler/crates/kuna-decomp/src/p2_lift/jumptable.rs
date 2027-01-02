@@ -6867,6 +6867,17 @@ impl JumpTable {
             .get_parent()
             .ok_or_else(|| KunaError::lowlevel("switchOver: BRANCHIND has no parent"))?;
 
+        // The parent is immutable throughout resolution. Parallel edges use
+        // the first slot, just as the forward scan does on small tables.
+        let switch = fd.bblocks_ref().block(parent);
+        let slots = (self.addresstable.len() >= 16 && switch.size_out() >= 16).then(|| {
+            let mut slots = crate::kuna_fasthash::FxHashMap::default();
+            slots.reserve(switch.size_out() as usize);
+            for pos in 0..switch.size_out() {
+                slots.entry(switch.get_out(pos)).or_insert(pos);
+            }
+            slots
+        });
         for i in 0..self.addresstable.len() {
             let addr = self.addresstable[i].clone();
             let op = target(&addr)?;
@@ -6876,17 +6887,11 @@ impl JumpTable {
                 .unwrap()
                 .get_parent()
                 .ok_or_else(|| KunaError::lowlevel("switchOver: target op has no parent"))?;
-            let nout = fd.bblocks_ref().block(parent).size_out();
-            let mut pos = 0;
-            while pos < nout {
-                if fd.bblocks_ref().block(parent).get_out(pos) == tmpbl {
-                    break;
-                }
-                pos += 1;
+            let pos = match &slots {
+                Some(slots) => slots.get(&tmpbl).copied(),
+                None => (0..switch.size_out()).find(|&pos| switch.get_out(pos) == tmpbl),
             }
-            if pos == nout {
-                return Err(KunaError::lowlevel("Jumptable destination not linked"));
-            }
+            .ok_or_else(|| KunaError::lowlevel("Jumptable destination not linked"))?;
             self.block2addr.push(IndexPair::new(pos, i as int4));
         }
         self.last_block = self.block2addr.last().unwrap().block_position; // Out-edge of last address

@@ -15386,3 +15386,6 @@ candidate, while preserving PE/Mach-O import slots inside executable sections an
 caller-declared-entry precedence.
 
 For large disjoint mapped segments, image reads use the sorted segment boundaries. Overlapping mappings preserve their first-match scan. Sorted function inventory extents use a forward span cursor, and executable membership on large section tables uses indexed range queries. The Itanium RTTI pass indexes typeinfo spans and groups sub-vtables by owner while retaining primary/header ordering. No-return discovery tracks failed terminal lookups when its initial sweeps do not converge, and rechecks dependent candidates in address order.
+
+
+Entry discovery and relocatable fact filtering reuse merged section-membership ranges for large batches. PE exception records retain first-section ownership on overlapping tables. Same-name symbol publication indexes addresses in large buckets and compacts removed slots in insertion order. Generated thunk names remember the earliest unused suffix while checking each candidate for collisions.

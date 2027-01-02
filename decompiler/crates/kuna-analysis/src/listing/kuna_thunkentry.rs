@@ -244,10 +244,10 @@ pub fn incremental_link_roots(file: &object::File) -> Vec<u64> {
         return Vec::new();
     }
     let execs = crate::entry::executable_sections(file);
-    let executable = |vma: u64| crate::entry::in_executable_section(&execs, vma);
+    let executable = crate::entry::executable_membership(&execs);
     let mut roots = Vec::new();
     for (start, _, code) in &execs {
-        for (stub, target) in table_runs(code, *start, executable) {
+        for (stub, target) in table_runs(code, *start, &executable) {
             roots.push(stub);
             roots.push(target);
         }

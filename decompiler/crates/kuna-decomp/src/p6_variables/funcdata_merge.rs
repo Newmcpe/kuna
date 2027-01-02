@@ -854,6 +854,7 @@ impl MergeContext for Funcdata {
     fn vn_copy_shadow(&self, a: VarnodeId, b: VarnodeId) -> bool {
         self.varnode_copy_shadow(a, b)
     }
+    fn exact_copy_shadow_roots(&self) -> bool { true }
     fn vn_partial_copy_shadow(&self, a: VarnodeId, b: VarnodeId, off: int4) -> bool {
         // C++ `b->partialCopyShadow(a, off)`: allow the partial-shadow overlap in
         // the pieced inflate/intersection tests (merge.cc:1640, variable.cc).

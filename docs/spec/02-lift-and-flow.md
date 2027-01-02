@@ -6099,3 +6099,6 @@ and pops its return address alone, so the frame keeps its offsets and the size i
 printed. A probe a symbol names takes the fixup at every call.
 
 Call specifications retain their ordered vector for prototype recovery. Once a function has more than 32 calls, operation lookups reuse a lazily built index. Appending a call updates the index. Changes to the vector order invalidate it. Mutable access can replace a specification, so the index checks exposed entries before the next lookup.
+
+
+Large switch tables index the first address slot for each destination and preserve outgoing-edge callback order and the final address sort.
